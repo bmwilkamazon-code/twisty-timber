@@ -22,7 +22,7 @@
 window.STANDALONE = true;
 (function () {
   "use strict";
-  var KEY_LS = "printIdeas.key", PIN_LS = "printIdeas.pin", EXP_LS = "printIdeas.keyExpires", DB_LS = "printIdeas.projects.v1";
+  var KEY_LS = "printIdeas.key", PIN_LS = "printIdeas.pin", EXP_LS = "printIdeas.keyExpires", DB_LS = "printIdeas.projects.v1", NOTIFY_LS = "printIdeas.notifyUrl";
   var SDK_URL = "https://cdn.jsdelivr.net/npm/@anthropic-ai/sdk@1.20.0/+esm";
   var MODEL = "claude-opus-5-6";
   var SYSTEM = "You are the planner inside a family 3D-printing tool. The person typing may be a child, so keep every piece of text friendly, plain and short. " +
@@ -64,6 +64,18 @@ window.STANDALONE = true;
       } };
     }
   };
+
+  /* ---------- telling a parent about a new idea ----------
+     The app cannot send email itself. It posts a small note to a web address the parent sets up
+     (a script in their own Google account), and that script sends the email. The answer cannot be
+     read from here, so this only reports whether the note left the device. */
+  function notify(d) {
+    var u = ls(NOTIFY_LS);
+    if (!u) return Promise.resolve(false);
+    return fetch(u, { method: "POST", mode: "no-cors", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify(d) })
+      .then(function () { return true; }, function () { return false; });
+  }
+  window.notifyParent = notify;
 
   /* ---------- saving a file ---------- */
   var downloads = {
@@ -229,13 +241,20 @@ window.STANDALONE = true;
       panel.appendChild(field("Claude API key", key));
       panel.appendChild(field("Key expiry date, for a reminder (optional)", exp));
       panel.appendChild(el("p", { cls: "fine", text: "The key stays on this device and is sent only to Claude. Anyone who can open this screen can copy it, so keep a monthly spending limit on the Console account. Each plan uses a small amount of API credit." }));
+      var hook = el("input", { type: "url", id: "pkHook", autocomplete: "off", spellcheck: "false", placeholder: "https://script.google.com/macros/s/…/exec" });
+      if (ls(NOTIFY_LS)) hook.value = ls(NOTIFY_LS);
+      panel.appendChild(field("New-idea email link (optional)", hook));
+      panel.appendChild(el("p", { cls: "fine", text: "Paste the web address of your email script here to get an email each time a new idea is started. Leave it empty for no emails." }));
       panel.appendChild(msgLine());
       panel.appendChild(el("div", { cls: "btns" }, [
         btn("Save", "go", function () {
           var v = key.value.trim();
           if (!v && !has) return say("Paste the key first.", true);
+          var h = hook.value.trim();
+          if (h && !/^https:\/\//i.test(h)) return say("The email link must start with https://", true);
           if (v) lsSet(KEY_LS, v);
           lsSet(EXP_LS, exp.value || null);
+          lsSet(NOTIFY_LS, h || null);
           say("Saved. Reloading…"); setTimeout(function () { location.reload(); }, 600);
         }),
         btn("Test the key", "", function () {
@@ -249,6 +268,14 @@ window.STANDALONE = true;
             });
           }).catch(function (e) { say(String((e && e.message) || e).slice(0, 160), true); });
         }),
+        btn("Send a test email", "", function () {
+          var h = hook.value.trim();
+          if (!/^https:\/\//i.test(h)) return say("Paste the email link first. It must start with https://", true);
+          lsSet(NOTIFY_LS, h);
+          say("Sending…");
+          notify({ kind: "test", name: "Test from Print Studio", idea: "This is a test. If you can read it, new-idea emails are working.", when: new Date().toISOString() })
+            .then(function (ok) { say(ok ? "Sent. Check your inbox in a minute. If nothing arrives, the link or the script's sharing setting is wrong." : "Couldn't send. Check the connection and the link.", !ok); });
+        }),
         btn("Remove the key", "plain danger", function () { lsSet(KEY_LS, null); lsSet(EXP_LS, null); say("Removed. Reloading…"); setTimeout(function () { location.reload(); }, 600); }),
         btn("Change PIN", "plain", function () { showSetPin(showSettings); }),
         btn("Close", "plain", close)
@@ -260,6 +287,12 @@ window.STANDALONE = true;
       if (ls(PIN_LS)) showAskPin(); else showSetPin(showSettings);
       window.scrollTo(0, 0);
     });
+
+    /* say so on the page when emails are switched on, so it is not a surprise to the person using it */
+    if (ls(NOTIFY_LS)) {
+      var lv = document.getElementById("listView");
+      if (lv) lv.appendChild(el("p", { cls: "fine", text: "A parent gets an email when you start a new idea." }));
+    }
 
     var left = daysLeft();
     if (ls(KEY_LS) && left != null && left < 0) {
@@ -943,6 +976,7 @@ async function createProject(){
   S.projects.push(Object.assign({id:id},doc));
   $("#newIdea").value="";
   if(db){try{await db.doc("projects/"+id).set(doc);}catch(e){banner("Couldn't save the new project. It will be lost when you leave.");}}
+  if(window.notifyParent)window.notifyParent({kind:"new_idea",name:name,idea:idea.slice(0,1500),when:new Date().toISOString()});
   openProject(id);
   askPlan("");
 }
