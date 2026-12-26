@@ -537,6 +537,11 @@ pre.msg{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 ui-monospace,C
       <span class="step">Package for the PC</span>
       <div id="packBody"></div>
       <button class="btn go wide" data-act="pack">Download the project package (.zip)</button>
+      <div id="modelFiles" class="sub" hidden>
+        <h3>Just the 3D file</h3>
+        <div class="btns"><button class="btn" data-act="dl3mf">Download .3mf</button><button class="btn" data-act="dlstl">Download .stl</button></div>
+        <p class="fine">For a printer app or slicer that can import a model. These hold the shape only, in millimetres, with every part laid out on the plate. They carry no print settings; the app you import into chooses those.</p>
+      </div>
       <p class="note" id="packMsg"></p>
       <div id="startBox" class="sub" hidden>
         <h3>Start message for the Claude session</h3>
@@ -1653,9 +1658,28 @@ function renderPack(){
   else if(r==="sculpt"&&V.kind==="glb"&&V.tris<=400000)items.push("Parts STL: the hi3d model converted to STL, with no real size");
   else if(r==="sculpt")items.push(V.kind==="glb"?"No mesh: this model is too heavy to convert on a phone. The notes carry the hi3d links.":"No mesh yet: load the GLB above to include it, or the notes carry the hi3d links");
   else items.push("No mesh yet: build the shape first");
+  $("#modelFiles").hidden=!(window.STANDALONE&&dl&&r==="parametric"&&rt.parts);
   $("#packBody").innerHTML='<ul>'+items.map(function(x){return '<li>'+esc(x)+'</li>';}).join("")+'</ul>'+
     '<div class="warn"><strong>This is a project starter, not a print file.</strong>The .3mf inside has shapes only: no settings, no presets, no gate. Your process builds the real plate on the PC with make_3mf.py.</div>'+
     '<p class="fine">The page can\'t send email or open a session itself. Save the zip, then attach it to an email or unzip it on the PC and paste the start message into a new Claude session in the 3D Printing environment.</p>';
+}
+/* every part in one mesh, spaced along X the same way the viewer and the 3MF lay them out */
+function laidOut(parts){
+  var xs=layout(parts),n=0,o=0;parts.forEach(function(q){n+=q.pos.length;});
+  var out=new Float32Array(n);
+  parts.forEach(function(q,i){for(var k=0;k<q.pos.length;k+=3){out[o++]=q.pos[k]+xs[i];out[o++]=q.pos[k+1];out[o++]=q.pos[k+2];}});
+  return out;
+}
+/* the bare model file. Only where the page can save any file type, which Claude's own save dialog does not allow */
+async function saveModel(kind){
+  var p=cur(),msg=$("#packMsg");if(!p||!rt.parts||!dl)return;
+  msg.className="note";msg.textContent="Making the file…";
+  await sleep(30);
+  try{
+    var f=folderOf(p),data=kind==="3mf"?threeMF(rt.parts):stlFrom(laidOut(rt.parts));
+    await dl.save({filename:f+"."+kind,data:new Blob([data],{type:kind==="3mf"?"model/3mf":"model/stl"})});
+    msg.className="note ok";msg.textContent="Saved "+f+"."+kind+". Look in Downloads.";
+  }catch(e){msg.className="note bad";msg.textContent="Couldn't save that file.";}
 }
 async function pack(){
   var p=cur(),msg=$("#packMsg");if(!p)return;
@@ -1712,6 +1736,8 @@ document.addEventListener("click",function(ev){
   else if(a==="recent")recent();
   else if(a==="attach")attach(Number(b.getAttribute("data-i")));
   else if(a==="pack")pack();
+  else if(a==="dl3mf")saveModel("3mf");
+  else if(a==="dlstl")saveModel("stl");
   else if(a==="copyStart"){
     var txt=$("#startMsg").textContent;
     (navigator.clipboard&&navigator.clipboard.writeText?navigator.clipboard.writeText(txt):Promise.reject()).then(function(){b.textContent="Copied";},function(){
