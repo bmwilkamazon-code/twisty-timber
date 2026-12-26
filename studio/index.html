@@ -541,6 +541,11 @@ pre.msg{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 ui-monospace,C
         <h3>Just the 3D file</h3>
         <div class="btns"><button class="btn" data-act="dl3mf">Download .3mf</button><button class="btn" data-act="dlstl">Download .stl</button></div>
         <p class="fine">For a printer app or slicer that can import a model. These hold the shape only, in millimetres, with every part laid out on the plate. They carry no print settings; the app you import into chooses those.</p>
+        <h3>Email the model</h3>
+        <label for="mailTo">Send it to
+          <input type="text" id="mailTo" inputmode="email" autocomplete="email" maxlength="120" placeholder="name@example.com"></label>
+        <button class="btn" data-act="mailModel">Email the .3mf</button>
+        <p class="note" id="mailMsg"></p>
       </div>
       <p class="note" id="packMsg"></p>
       <div id="startBox" class="sub" hidden>
@@ -1659,6 +1664,7 @@ function renderPack(){
   else if(r==="sculpt")items.push(V.kind==="glb"?"No mesh: this model is too heavy to convert on a phone. The notes carry the hi3d links.":"No mesh yet: load the GLB above to include it, or the notes carry the hi3d links");
   else items.push("No mesh yet: build the shape first");
   $("#modelFiles").hidden=!(window.STANDALONE&&dl&&r==="parametric"&&rt.parts);
+  if(!$("#mailTo").value){try{$("#mailTo").value=localStorage.getItem("printIdeas.mailTo")||"";}catch(e){}}
   $("#packBody").innerHTML='<ul>'+items.map(function(x){return '<li>'+esc(x)+'</li>';}).join("")+'</ul>'+
     '<div class="warn"><strong>This is a project starter, not a print file.</strong>The .3mf inside has shapes only: no settings, no presets, no gate. Your process builds the real plate on the PC with make_3mf.py.</div>'+
     '<p class="fine">The page can\'t send email or open a session itself. Save the zip, then attach it to an email or unzip it on the PC and paste the start message into a new Claude session in the 3D Printing environment.</p>';
@@ -1680,6 +1686,40 @@ async function saveModel(kind){
     await dl.save({filename:f+"."+kind,data:new Blob([data],{type:kind==="3mf"?"model/3mf":"model/stl"})});
     msg.className="note ok";msg.textContent="Saved "+f+"."+kind+". Look in Downloads.";
   }catch(e){msg.className="note bad";msg.textContent="Couldn't save that file.";}
+}
+/* Emails the model. First choice: hand the file to the device's share menu, which attaches it for you.
+   Android only allows some file types that way, so if it refuses, save the file and open an email
+   that is already addressed, with a line saying which file to attach. */
+function emailModel(){
+  var p=cur(),msg=$("#mailMsg");if(!p||!rt.parts)return;
+  var to=$("#mailTo").value.trim();
+  if(to&&!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)){msg.className="note bad";msg.textContent="That email address doesn't look right.";return;}
+  try{localStorage.setItem("printIdeas.mailTo",to);}catch(e){}
+  var f=folderOf(p),name=f+".3mf",subject="3D model: "+(p.name||f),body="Here is my 3D model, "+name+".";
+  var file;
+  try{file=new File([threeMF(rt.parts)],name,{type:"model/3mf"});}
+  catch(e){msg.className="note bad";msg.textContent="Couldn't make the file.";return;}
+  var canAttach=false;
+  try{canAttach=!!(navigator.canShare&&navigator.share&&navigator.canShare({files:[file]}));}catch(e){}
+  if(canAttach){
+    navigator.share({files:[file],title:subject,text:body}).then(function(){
+      msg.className="note ok";msg.textContent="Choose your email app. The model is attached"+(to?"; send it to "+to+".":".");
+    },function(e){
+      if(e&&e.name==="AbortError"){msg.className="note";msg.textContent="Not sent.";}
+      else twoStep();
+    });
+    return;
+  }
+  twoStep();
+  function twoStep(){
+    if(!dl){msg.className="note bad";msg.textContent="Saving files isn't available here.";return;}
+    dl.save({filename:name,data:file}).then(function(){
+      var a=document.createElement("a");
+      a.href="mailto:"+to+"?subject="+encodeURIComponent(subject)+"&body="+encodeURIComponent(body+"\n\nThe file "+name+" is in Downloads. Tap the paperclip to attach it.");
+      document.body.appendChild(a);a.click();a.remove();
+      msg.className="note";msg.textContent="This tablet won't attach a model file by itself. "+name+" is saved in Downloads and an email is open: tap the paperclip, pick "+name+", then Send.";
+    },function(){msg.className="note bad";msg.textContent="Couldn't save the file.";});
+  }
 }
 async function pack(){
   var p=cur(),msg=$("#packMsg");if(!p)return;
@@ -1738,6 +1778,7 @@ document.addEventListener("click",function(ev){
   else if(a==="pack")pack();
   else if(a==="dl3mf")saveModel("3mf");
   else if(a==="dlstl")saveModel("stl");
+  else if(a==="mailModel")emailModel();
   else if(a==="copyStart"){
     var txt=$("#startMsg").textContent;
     (navigator.clipboard&&navigator.clipboard.writeText?navigator.clipboard.writeText(txt):Promise.reject()).then(function(){b.textContent="Copied";},function(){
