@@ -1,0 +1,1756 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#11161c">
+<title>Print Studio</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style>
+</head>
+<body>
+<script>
+/* Standalone mode for Print Studio.
+   The tool was written to run inside Claude, where Claude supplies planning, storage and file saving.
+   Outside Claude this file supplies the same three things itself:
+     planning  -> the Claude API, with a key a parent enters on this device
+     storage   -> this device's own browser storage
+     saving    -> an ordinary browser download
+   hi3d is not available here; it needs a Claude account. */
+window.STANDALONE = true;
+(function () {
+  "use strict";
+  var KEY_LS = "printIdeas.key", PIN_LS = "printIdeas.pin", EXP_LS = "printIdeas.keyExpires", DB_LS = "printIdeas.projects.v1";
+  var SDK_URL = "https://cdn.jsdelivr.net/npm/@anthropic-ai/sdk@1.20.0/+esm";
+  var MODEL = "claude-opus-5-6";
+  var SYSTEM = "You are the planner inside a family 3D-printing tool. The person typing may be a child, so keep every piece of text friendly, plain and short. " +
+    "Only help with planning a physical object to 3D print. If the request is not for an object that is suitable for a child to make, do not plan it: " +
+    "still follow the output format you are given, but use the summary to kindly suggest picking a different idea, and leave the parts list empty.";
+
+  function ls(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function lsSet(k, v) { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, v); return true; } catch (e) { return false; } }
+
+  /* ---------- projects, kept on this device ---------- */
+  var docs = {};
+  try { docs = JSON.parse(ls(DB_LS) || "{}") || {}; } catch (e) { docs = {}; }
+  var subs = [];
+  function snap() {
+    return { metadata: { fromCache: false, hasPendingWrites: false },
+      docs: Object.keys(docs).map(function (id) { return { id: id, exists: true, data: function () { return docs[id]; } }; }) };
+  }
+  function persist() {
+    var ok = lsSet(DB_LS, JSON.stringify(docs)), s = snap();
+    subs.forEach(function (f) { try { f(s); } catch (e) {} });
+    return ok ? Promise.resolve() : Promise.reject({ code: "quota_exceeded", message: "This device's storage is full" });
+  }
+  var db = {
+    doc: function (path) {
+      var id = String(path).split("/")[1];
+      return {
+        set: function (d) { docs[id] = JSON.parse(JSON.stringify(d)); return persist(); },
+        update: function (d) {
+          if (!docs[id]) return Promise.reject({ code: "invalid_argument", message: "No such project" });
+          Object.assign(docs[id], JSON.parse(JSON.stringify(d))); return persist();
+        },
+        delete: function () { delete docs[id]; return persist(); }
+      };
+    },
+    collection: function () {
+      return { onSnapshot: function (next) {
+        subs.push(next); setTimeout(function () { next(snap()); }, 0);
+        return function () { subs = subs.filter(function (f) { return f !== next; }); };
+      } };
+    }
+  };
+
+  /* ---------- saving a file ---------- */
+  var downloads = {
+    save: function (req) {
+      return new Promise(function (resolve, reject) {
+        try {
+          var blob = req.data instanceof Blob ? req.data : new Blob([req.data]);
+          var url = URL.createObjectURL(blob), a = document.createElement("a");
+          a.href = url; a.download = req.filename; document.body.appendChild(a); a.click(); a.remove();
+          setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+          resolve({ status: "saved" });
+        } catch (e) { reject({ code: "unavailable", message: String(e) }); }
+      });
+    }
+  };
+
+  /* ---------- planning, through the Claude API ---------- */
+  var sdkLoad = null;
+  function getClient() {
+    if (!sdkLoad) sdkLoad = import(SDK_URL);
+    return sdkLoad.then(function (m) {
+      var Anthropic = m.default;
+      return { Anthropic: Anthropic, client: new Anthropic({ apiKey: ls(KEY_LS) || "", dangerouslyAllowBrowser: true }) };
+    }, function () { sdkLoad = null; throw { code: "upstream_error", message: "Could not load the Claude library. Check the connection." }; });
+  }
+  function isA(e, Cls) { return typeof Cls === "function" && e instanceof Cls; }
+  /* most specific first; the page branches on .code */
+  function mapErr(Anthropic, e) {
+    if (e && typeof e.code === "string" && !(e instanceof Error)) return e;
+    if (isA(e, Anthropic.APIUserAbortError)) return { code: "cancelled", message: "Stopped" };
+    if (isA(e, Anthropic.AuthenticationError) || isA(e, Anthropic.PermissionDeniedError)) return { code: "bad_key", message: e.message };
+    if (isA(e, Anthropic.RateLimitError)) return { code: "rate_limited", message: e.message };
+    if (isA(e, Anthropic.BadRequestError)) return { code: "bad_request", message: e.message };
+    if (isA(e, Anthropic.APIConnectionError)) return { code: "upstream_error", message: e.message };
+    if (isA(e, Anthropic.APIError)) return { code: "upstream_error", message: e.message };
+    return { code: "upstream_error", message: String((e && e.message) || e) };
+  }
+  function ask(input, opts, effort) {
+    opts = opts || {};
+    return getClient().then(function (x) {
+      var acc = "";
+      var messages = typeof input === "string" ? [{ role: "user", content: input }] : input;
+      var stream = x.client.beta.messages.stream({
+        model: MODEL,
+        max_tokens: 32000,
+        system: SYSTEM,
+        thinking: { type: "adaptive" },
+        output_config: { effort: effort },
+        betas: ["server-side-fallback-2026-07-01"],
+        fallbacks: "default",
+        messages: messages
+      }, opts.signal ? { signal: opts.signal } : undefined);
+      stream.on("text", function (delta) {
+        acc += delta;
+        if (opts.onText) { try { opts.onText({ text: acc, delta: delta }); } catch (e) {} }
+      });
+      return stream.finalMessage().then(function (msg) {
+        if (msg.stop_reason === "refusal") throw { code: "refused", message: "Declined" };
+        var text = msg.content.filter(function (b) { return b.type === "text"; }).map(function (b) { return b.text; }).join("");
+        if (!text.trim()) throw { code: "empty_completion", message: "No answer" };
+        return { text: text, truncated: msg.stop_reason === "max_tokens", modelTierApplied: "default" };
+      }).catch(function (e) { throw mapErr(x.Anthropic, e); });
+    });
+  }
+  function parseJson(text) {
+    var tries = [text], fence = /```(?:json)?\s*([\s\S]*?)```/.exec(text), a = text.search(/[\[{]/), b = Math.max(text.lastIndexOf("}"), text.lastIndexOf("]"));
+    if (fence) tries.push(fence[1]);
+    if (a >= 0 && b > a) tries.push(text.slice(a, b + 1));
+    for (var i = 0; i < tries.length; i++) { try { return JSON.parse(tries[i]); } catch (e) {} }
+    return undefined;
+  }
+  function sample(input, opts) { return ask(input, opts, opts && opts.modelTier === "quick" ? "low" : "medium"); }
+  sample.json = function (input, opts) {
+    return sample(input, opts).then(function (r) {
+      var v = r.truncated ? undefined : parseJson(r.text);
+      if (v === undefined) throw { code: "invalid_json", message: "Not JSON", text: r.text };
+      return v;
+    });
+  };
+  sample.limits = function () { return Promise.resolve({ maxPromptBytes: 262144 }); };
+
+  window.claude = {
+    use: function (name) {
+      return Promise.resolve(name === "db" ? db : name === "downloads" ? downloads : name === "sample" ? (ls(KEY_LS) ? sample : null) : null);
+    }
+  };
+
+  /* ---------- parent screen ---------- */
+  function hashPin(pin) {
+    return crypto.subtle.digest("SHA-256", new TextEncoder().encode("printIdeas:" + pin)).then(function (buf) {
+      return Array.prototype.map.call(new Uint8Array(buf), function (b) { return ("0" + b.toString(16)).slice(-2); }).join("");
+    });
+  }
+  function el(tag, attrs, kids) {
+    var n = document.createElement(tag);
+    Object.keys(attrs || {}).forEach(function (k) { if (k === "text") n.textContent = attrs[k]; else if (k === "cls") n.className = attrs[k]; else n.setAttribute(k, attrs[k]); });
+    (kids || []).forEach(function (c) { n.appendChild(c); });
+    return n;
+  }
+  function daysLeft() {
+    var d = ls(EXP_LS); if (!d) return null;
+    var t = Date.parse(d + "T23:59:59"); if (isNaN(t)) return null;
+    return Math.ceil((t - Date.now()) / 86400000);
+  }
+
+  document.addEventListener("DOMContentLoaded", function () {
+    var bal = document.getElementById("bal");
+    var gear = el("button", { cls: "bal", id: "parentBtn", type: "button", text: "Parent setup" });
+    if (bal) { bal.hidden = true; bal.parentNode.appendChild(gear); }
+    ["privNote", "recentBox"].forEach(function (id) { var n = document.getElementById(id); if (n) n.hidden = true; });
+    var q = document.querySelector('[data-act="quoteImg"]');
+    if (q) {
+      q.hidden = true;
+      q.parentNode.insertBefore(el("p", { cls: "note", text: "Sculpting with hi3d needs a grown-up's account. Write the description here, then show it to a parent." }), q);
+    }
+
+    var panel = el("section", { cls: "panel", id: "parentPanel", hidden: "" });
+    var wrap = document.querySelector(".wrap");
+    wrap.insertBefore(panel, wrap.firstChild);
+
+    function close() { panel.hidden = true; panel.innerHTML = ""; }
+    function msgLine() { return el("p", { cls: "note", id: "parentMsg" }); }
+    function say(text, bad) { var m = document.getElementById("parentMsg"); if (m) { m.textContent = text; m.className = "note" + (bad ? " bad" : " ok"); } }
+    function field(label, input) { return el("label", { for: input.id }, [document.createTextNode(label), input]); }
+    function btn(text, cls, fn) { var b = el("button", { cls: "btn" + (cls ? " " + cls : ""), type: "button", text: text }); b.addEventListener("click", fn); return b; }
+
+    function showSetPin(next) {
+      panel.innerHTML = "";
+      var a = el("input", { type: "password", id: "pin1", inputmode: "numeric", autocomplete: "off", maxlength: "12" });
+      var b = el("input", { type: "password", id: "pin2", inputmode: "numeric", autocomplete: "off", maxlength: "12" });
+      panel.appendChild(el("h2", { text: "Choose a parent PIN" }));
+      panel.appendChild(el("p", { cls: "note", text: "This PIN keeps the setup screen for grown-ups. Use at least 4 digits." }));
+      panel.appendChild(field("PIN", a)); panel.appendChild(field("PIN again", b)); panel.appendChild(msgLine());
+      panel.appendChild(el("div", { cls: "btns" }, [
+        btn("Save PIN", "go", function () {
+          if (a.value.length < 4) return say("Use at least 4 digits.", true);
+          if (a.value !== b.value) return say("The two PINs don't match.", true);
+          hashPin(a.value).then(function (h) { lsSet(PIN_LS, h); next(); });
+        }),
+        btn("Cancel", "plain", close)
+      ]));
+      panel.hidden = false; a.focus();
+    }
+    function showAskPin() {
+      panel.innerHTML = "";
+      var a = el("input", { type: "password", id: "pinAsk", inputmode: "numeric", autocomplete: "off", maxlength: "12" });
+      panel.appendChild(el("h2", { text: "Parent setup" }));
+      panel.appendChild(field("Parent PIN", a)); panel.appendChild(msgLine());
+      function go() { hashPin(a.value).then(function (h) { if (h === ls(PIN_LS)) showSettings(); else say("That PIN isn't right.", true); }); }
+      a.addEventListener("keydown", function (e) { if (e.key === "Enter") go(); });
+      panel.appendChild(el("div", { cls: "btns" }, [btn("Open", "go", go), btn("Cancel", "plain", close)]));
+      panel.hidden = false; a.focus();
+    }
+    function showSettings() {
+      panel.innerHTML = "";
+      var has = !!ls(KEY_LS), left = daysLeft();
+      var key = el("input", { type: "password", id: "pkKey", autocomplete: "off", spellcheck: "false", placeholder: has ? "A key is saved. Type a new one to replace it." : "Paste the Claude API key" });
+      var exp = el("input", { type: "date", id: "pkExp" }); if (ls(EXP_LS)) exp.value = ls(EXP_LS);
+      panel.appendChild(el("h2", { text: "Parent setup" }));
+      panel.appendChild(el("p", { cls: "note", text: has
+        ? "Planning is switched on." + (left == null ? "" : left < 0 ? " The key's expiry date has passed." : " The key expires in " + left + " day" + (left === 1 ? "" : "s") + ".")
+        : "Planning is switched off until a Claude API key is saved here." }));
+      panel.appendChild(field("Claude API key", key));
+      panel.appendChild(field("Key expiry date, for a reminder (optional)", exp));
+      panel.appendChild(el("p", { cls: "fine", text: "The key stays on this device and is sent only to Claude. Anyone who can open this screen can copy it, so keep a monthly spending limit on the Console account. Each plan uses a small amount of API credit." }));
+      panel.appendChild(msgLine());
+      panel.appendChild(el("div", { cls: "btns" }, [
+        btn("Save", "go", function () {
+          var v = key.value.trim();
+          if (!v && !has) return say("Paste the key first.", true);
+          if (v) lsSet(KEY_LS, v);
+          lsSet(EXP_LS, exp.value || null);
+          say("Saved. Reloading…"); setTimeout(function () { location.reload(); }, 600);
+        }),
+        btn("Test the key", "", function () {
+          if (key.value.trim()) lsSet(KEY_LS, key.value.trim());
+          if (!ls(KEY_LS)) return say("There is no key to test.", true);
+          say("Testing…");
+          getClient().then(function (x) {
+            return x.client.models.list({ limit: 1 }).then(function () { say("The key works. Press Save to finish."); }, function (e) {
+              var m = mapErr(x.Anthropic, e);
+              say(m.code === "bad_key" ? "Claude did not accept that key. Check it was copied in full and hasn't expired." : "Couldn't reach Claude to test it: " + String(m.message).slice(0, 140), true);
+            });
+          }).catch(function (e) { say(String((e && e.message) || e).slice(0, 160), true); });
+        }),
+        btn("Remove the key", "plain danger", function () { lsSet(KEY_LS, null); lsSet(EXP_LS, null); say("Removed. Reloading…"); setTimeout(function () { location.reload(); }, 600); }),
+        btn("Change PIN", "plain", function () { showSetPin(showSettings); }),
+        btn("Close", "plain", close)
+      ]));
+      panel.hidden = false;
+    }
+    gear.addEventListener("click", function () {
+      if (!panel.hidden) return close();
+      if (ls(PIN_LS)) showAskPin(); else showSetPin(showSettings);
+      window.scrollTo(0, 0);
+    });
+
+    var left = daysLeft();
+    if (ls(KEY_LS) && left != null && left < 0) {
+      var b = document.getElementById("banner");
+      if (b) { b.textContent = "Planning may be switched off: the key's date has passed. Ask a parent to open Parent setup."; b.hidden = false; }
+    }
+  });
+
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(function () {});
+})();
+
+</script>
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Print Idea Generator</title>
+<meta name="claude:search" content="Print Idea Generator turns a 3D printing idea typed in plain words into a build plan, a shape rendered on a printer bed grid, and a project package to download. A person describes an object, reviews size and print settings, spins the 3D preview, and can sculpt organic shapes through an image-to-3D service. Phone-width tool with step panels and a 3D viewer. Also a 3D print project planner or idea-to-model generator.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;700&display=swap">
+<style>
+/* Layout: one phone-width column. An idea becomes a plan, a shape on a 220 mm bed, then a package for the PC. */
+:root{
+  --bg:#f1f4f7; --surface:#ffffff; --sunk:#e8ecf1; --ink:#17212b; --muted:#566373; --line:#d3dae3;
+  --accent:#a35f00; --on-accent:#ffffff; --accent-soft:#fbefd9;
+  --ok:#1c7a4b; --bad:#b3261e; --bad-soft:#fbe9e7;
+  --display:"Space Grotesk","Segoe UI",system-ui,sans-serif;
+  --body:"Inter","Segoe UI",system-ui,-apple-system,sans-serif;
+}
+@media (prefers-color-scheme: dark){ :root:not([data-theme="light"]){
+  --bg:#11161c; --surface:#1a212a; --sunk:#232c37; --ink:#e7ecf2; --muted:#97a4b3; --line:#2e3946;
+  --accent:#f0a630; --on-accent:#1b1300; --accent-soft:#3a2c10;
+  --ok:#5fcf95; --bad:#ff8a80; --bad-soft:#3b1d1b; color-scheme:dark } }
+:root[data-theme="dark"]{
+  --bg:#11161c; --surface:#1a212a; --sunk:#232c37; --ink:#e7ecf2; --muted:#97a4b3; --line:#2e3946;
+  --accent:#f0a630; --on-accent:#1b1300; --accent-soft:#3a2c10;
+  --ok:#5fcf95; --bad:#ff8a80; --bad-soft:#3b1d1b; color-scheme:dark }
+
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--ink);font:400 16px/1.5 var(--body)}
+body::before{content:"";position:fixed;inset:0 0 auto;height:env(safe-area-inset-top,0px);z-index:10;background:var(--surface)}
+h1,h2,h3{font-family:var(--display);margin:0;text-wrap:balance;line-height:1.2}
+h1{font-size:18px;font-weight:700}
+h2{font-size:20px;font-weight:700}
+h3{font-size:16px;font-weight:700}
+p{margin:0}
+ul,ol{margin:0;padding-left:20px}
+.bar{position:sticky;top:env(safe-area-inset-top,0px);z-index:9;background:var(--surface);border-bottom:1px solid var(--line)}
+.bar-in,.wrap{max-width:640px;margin:0 auto;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+.bar-in{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-block:10px}
+.bal{font:600 13px var(--body);font-variant-numeric:tabular-nums;background:var(--accent-soft);color:var(--ink);border:1px solid var(--line);border-radius:999px;padding:8px 12px;min-height:40px;cursor:pointer;white-space:nowrap}
+.wrap{padding-block:16px 40px;display:flex;flex-direction:column;gap:16px}
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px;display:flex;flex-direction:column;gap:12px;min-width:0}
+.step{font:600 12px var(--body);letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+label{font-weight:500;font-size:14px;display:flex;flex-direction:column;gap:6px}
+label.row{flex-direction:row;align-items:flex-start;gap:10px;font-weight:400}
+label.row input{margin-top:3px;width:18px;height:18px;flex:none}
+input[type=text],input[type=file],textarea,select{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px;width:100%;min-height:44px}
+textarea{resize:vertical;min-height:88px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media (max-width:420px){.grid2{grid-template-columns:1fr}}
+.btn{font:600 15px var(--body);min-height:46px;padding:10px 16px;border-radius:8px;border:1px solid var(--line);background:var(--sunk);color:var(--ink);cursor:pointer;text-align:center;text-decoration:none;display:inline-flex;align-items:center;justify-content:center}
+.btn.go,.btn.spend{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
+.btn.spend,.btn.wide{width:100%}
+.btn.plain{background:transparent}
+.btn.danger{color:var(--bad)}
+.btn.on{border-color:var(--accent);background:var(--accent-soft)}
+.btn:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.btns{display:flex;flex-wrap:wrap;gap:8px}
+.note{font-size:14px;color:var(--muted)}
+.note.bad{color:var(--bad)}
+.note.ok{color:var(--ok)}
+.fine{font-size:13px;color:var(--muted)}
+.warn{background:var(--bad-soft);border:1px solid var(--bad);border-radius:8px;padding:12px;font-size:14px}
+.warn strong{display:block;margin-bottom:4px}
+.quote{border:1px solid var(--accent);background:var(--accent-soft);border-radius:8px;padding:12px;display:flex;flex-direction:column;gap:10px}
+.quote dl{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:0}
+.quote dt{font-size:12px;color:var(--muted)}
+.quote dd{margin:0;font:700 18px var(--display);font-variant-numeric:tabular-nums}
+.steps{display:flex;gap:6px;list-style:none;margin:0;padding:0;flex-wrap:wrap}
+.steps li{font-size:12px;font-weight:600;padding:4px 10px;border-radius:999px;border:1px solid var(--line);color:var(--muted)}
+.steps li.done{color:var(--ok);border-color:var(--ok)}
+.steps li.now{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
+.plist{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+.pitem{width:100%;text-align:left;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px;cursor:pointer;color:var(--ink);font:inherit;display:flex;justify-content:space-between;align-items:center;gap:12px;min-height:60px}
+.pitem b{font-family:var(--display);display:block;overflow-wrap:anywhere}
+.pitem small{color:var(--muted)}
+.chip{font-size:12px;font-weight:600;padding:3px 10px;border-radius:999px;border:1px solid var(--line);color:var(--muted);white-space:nowrap}
+.imgs{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.tile{position:relative;padding:0;border:2px solid var(--line);border-radius:8px;overflow:hidden;background:var(--sunk);cursor:pointer;aspect-ratio:1/1;max-width:100%;color:var(--ink);font:inherit}
+.tile img{width:100%;height:100%;object-fit:cover;display:block}
+.tile.on{border-color:var(--accent)}
+.tile .tag{position:absolute;left:6px;top:6px;background:var(--accent);color:var(--on-accent);font-size:12px;font-weight:700;border-radius:6px;padding:2px 8px}
+.tile .num{position:absolute;right:6px;bottom:6px;background:var(--surface);color:var(--muted);font-size:11px;border-radius:6px;padding:1px 6px}
+.meter{height:10px;background:var(--sunk);border-radius:999px;overflow:hidden}
+.meter i{display:block;height:100%;background:var(--accent);width:0;transition:width .4s}
+@media (prefers-reduced-motion:reduce){.meter i{transition:none}}
+#viewer{width:100%;aspect-ratio:1/1;max-height:60vh;max-width:100%;background:var(--sunk);border:1px solid var(--line);border-radius:8px;overflow:hidden}
+#viewer canvas{width:100%;height:100%;display:block;touch-action:none}
+table.kv{width:100%;border-collapse:collapse;font-size:14px}
+table.kv th{text-align:left;font-weight:500;color:var(--muted);padding:6px 12px 6px 0;vertical-align:top;width:42%}
+table.kv td{padding:6px 0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+table.kv tr+tr th,table.kv tr+tr td{border-top:1px solid var(--line)}
+td.flag{color:var(--bad);font-weight:600}
+.tasks{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+.tasks li{border:1px solid var(--line);border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:8px;font-size:14px}
+a{color:var(--accent)}
+details summary{cursor:pointer;font-weight:600;min-height:32px}
+.path{display:grid;grid-template-columns:1fr;gap:12px;font-size:14px}
+.path h3{font-size:14px}
+.sub{display:flex;flex-direction:column;gap:12px;min-width:0}
+pre.msg{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 ui-monospace,Consolas,monospace;background:var(--sunk);border-radius:8px;padding:12px;margin:0;user-select:all}
+</style>
+
+<header class="bar"><div class="bar-in">
+  <h1>Print Idea Generator</h1>
+  <button class="bal" id="bal" data-act="balance" title="Refresh hi3d balance">hi3d …</button>
+</div></header>
+
+<div class="wrap">
+  <p class="note bad" id="banner" hidden></p>
+
+  <!-- ============ project list ============ -->
+  <div id="listView" style="display:contents">
+    <section class="panel">
+      <h2>What do you want to make?</h2>
+      <label for="newIdea">Say it the way you'd say it out loud
+        <textarea id="newIdea" maxlength="1500" placeholder="I would like to create a pickleball"></textarea>
+      </label>
+      <button class="btn go" data-act="create">Start the project</button>
+      <p class="fine">Claude turns the idea into a plan that follows your print process, then builds a shape you can spin. Planning uses your Claude usage. hi3d points are only spent on a button that shows the number.</p>
+    </section>
+    <section>
+      <ul class="plist" id="plist"></ul>
+      <p class="note" id="plistNote">Loading your projects…</p>
+    </section>
+    <button class="btn wide" id="installBtn" hidden>Install as app</button>
+    <script type="module">
+    /* desktop app: an install button where Claude offers one, and the app's own icon */
+    const desktop = await window.claude?.use?.("desktop").catch(() => null);
+    if (desktop?.app) {
+      const c = document.createElement("canvas"); c.width = c.height = 256;
+      const g = c.getContext("2d");
+      const face = (color, pts) => { g.fillStyle = color; g.beginPath(); pts.forEach(p => g.lineTo(p[0], p[1])); g.closePath(); g.fill(); };
+      g.fillStyle = "#17212b"; g.beginPath(); g.roundRect(12, 12, 232, 232, 52); g.fill();
+      face("#ffd489", [[128, 54], [190, 88], [128, 122], [66, 88]]);
+      face("#f0a630", [[66, 88], [128, 122], [128, 196], [66, 162]]);
+      face("#a35f00", [[190, 88], [128, 122], [128, 196], [190, 162]]);
+      desktop.app.dock.setIcon(c.toDataURL("image/png")).catch(console.error);
+    }
+    if (desktop?.install && !desktop.fs) {
+      const b = document.getElementById("installBtn");
+      const offer = state => {
+        if (state === "opened" || state === "cancelled") return;
+        const open = state === "installed" && desktop.install.open;
+        b.hidden = !(open || state === "available");
+        b.textContent = open ? "Open the app" : "Install as app";
+        b.onclick = () => desktop.install[open ? "open" : "request"]().then(offer, console.error);
+      };
+      desktop.install.state().then(offer, console.error);
+    }
+    </script>
+    <p class="fine" id="privNote">Keep this page private. It plans with the Claude account and spends the hi3d points of whoever opens it.</p>
+  </div>
+
+  <!-- ============ one project ============ -->
+  <div id="projView" hidden style="display:contents">
+    <div class="btns"><button class="btn plain" data-act="back">← Projects</button></div>
+    <div>
+      <h2 id="pName"></h2>
+      <p class="fine" id="pMeta"></p>
+    </div>
+    <ol class="steps" id="steps"></ol>
+
+    <section class="panel">
+      <details>
+        <summary>The process this follows</summary>
+        <div class="path">
+          <div><h3>On the phone, in this tool</h3>
+            <ol><li>Idea, in your words</li><li>Plan: size, material, settings, risks, open questions</li><li>Shape, built from measurements or sculpted with hi3d</li><li>Render check against the 220 mm bed</li><li>Package: notes, meshes and a start message</li></ol></div>
+          <div><h3>On the PC, in a Claude session</h3>
+            <ol><li>Project folder and notes file, under In Think Tank</li><li>Mesh reloaded from disk and checked</li><li>Fit test for any parts that mate</li><li>3MF and presets built with make_3mf.py</li><li>Board row and review viewer</li><li>Ready-to-slice gate, on your go-ahead for that plate</li><li>G-code read back, then "100% Ready"</li><li>You slice and send</li></ol></div>
+          <div><h3>Design rules the plan is checked against</h3>
+            <ul><li>Parts stay 15 mm plus the brim away from the bed edge, and more than two brim widths apart</li><li>Slip fits get 0.5 mm clearance per side; bridged openings print about 1 mm short</li><li>The first layer needs real flat area on the plate</li><li>Meshes stay light and closed</li><li>A second colour starts low in the part</li></ul></div>
+          <p class="fine">A digest of PRINT PROCESS.txt as read on 20 Nov 2026. That file wins wherever this differs.</p>
+        </div>
+      </details>
+    </section>
+
+    <!-- plan -->
+    <section class="panel" id="secPlan">
+      <span class="step">Idea and plan</span>
+      <p id="ideaText"></p>
+      <div id="planBody"></div>
+      <div id="planAsk" class="sub">
+        <label for="change">Answer a question or change something
+          <textarea id="change" maxlength="1500" placeholder="Make it 10% bigger. Use PETG. Split it in two halves."></textarea></label>
+        <div class="btns"><button class="btn" data-act="replan">Update the plan</button><button class="btn plain" data-act="stopPlan" id="stopPlan" hidden>Stop</button></div>
+      </div>
+      <p class="note" id="planMsg"></p>
+    </section>
+
+    <!-- route switch -->
+    <section class="panel">
+      <span class="step">Shape</span>
+      <div class="btns" id="routeBtns"></div>
+      <p class="fine" id="routeWhy"></p>
+
+      <div id="routeParam" class="sub">
+        <div id="paramBody"></div>
+      </div>
+
+      <div id="routeSculpt" class="sub" hidden>
+        <p class="note">hi3d can't build from words alone. It draws the idea from four sides, then builds the model from those drawings. The result has no real size.</p>
+        <label for="prompt">What hi3d should draw
+          <textarea id="prompt" maxlength="1800" placeholder="A sitting fox figurine with a big tail, chunky and simple"></textarea></label>
+        <div class="btns"><button class="btn plain" data-act="suggest" id="suggestBtn">Suggest wording from the plan</button></div>
+        <p class="fine" id="suggestMsg"></p>
+        <label class="row" for="printWords"><input type="checkbox" id="printWords" checked>
+          <span>Add print-friendly wording: <em>single solid object, whole object in frame, plain white background, no thin or floating parts</em></span></label>
+        <div class="grid2">
+          <label for="imgModel">Image model
+            <select id="imgModel"><option>Nano-Banana 2</option><option>Nano-Banana-Pro</option><option>GPT Image 2.6 Flare</option><option>GPT Image 2.6 Sunburst</option></select></label>
+          <label for="imgStyle">Style
+            <select id="imgStyle">
+              <option value="">None</option><option value="stone-sculpture">Stone sculpture</option><option value="sci-fi-armor">Sci-fi armor</option>
+              <option value="steampunk">Steampunk</option><option value="filigree-ivory">Filigree ivory</option><option value="urban-art">Urban art</option>
+            </select></label>
+        </div>
+        <button class="btn" data-act="quoteImg">Get image quote (free)</button>
+        <div id="imgQuote"></div>
+        <h3>Views</h3>
+        <div id="viewsBody"></div>
+        <div id="secModel" class="sub" hidden>
+          <h3>Model</h3>
+          <div id="modelStatus"></div>
+          <div id="modelForm" class="sub">
+            <div class="grid2">
+              <label for="mVersion">Version
+                <select id="mVersion"><option value="v3.0">v3.0 (newest)</option><option value="v2.1">v2.1</option><option value="v2.0">v2.0</option></select></label>
+              <label for="mQuality">Quality
+                <select id="mQuality"></select></label>
+            </div>
+            <label for="mType">What to build
+              <select id="mType"><option value="model_with_texture">Shape with colour texture</option><option value="model_only">Shape only (enough for an STL)</option></select></label>
+            <label class="row" for="mPbr"><input type="checkbox" id="mPbr" checked><span>PBR materials (only matters with texture; off saves 5 points)</span></label>
+            <button class="btn" data-act="quoteModel">Get model quote (free)</button>
+            <div id="modelQuote"></div>
+          </div>
+        </div>
+        <div id="secFiles" class="sub" hidden>
+          <h3>Files</h3>
+          <div id="filesBody"></div>
+          <label for="glbFile">Load a GLB you downloaded, to render it here
+            <input type="file" id="glbFile" accept=".glb,model/gltf-binary"></label>
+          <p class="fine">This page can't pull the model straight from hi3d. Download the GLB with the link above, then choose that file.</p>
+        </div>
+        <details id="recentBox">
+          <summary>Recent hi3d tasks</summary>
+          <div class="sub">
+            <p class="note">Reuse drawings or a model you already paid for, or find a job after a dropped connection. Looking is free.</p>
+            <button class="btn" data-act="recent">Show recent tasks</button>
+            <div id="recentBody"></div>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <!-- render -->
+    <section class="panel" id="secRender">
+      <span class="step">Rendering</span>
+      <div id="viewer" hidden></div>
+      <div id="viewerInfo"><p class="note">The shape appears here once it is built.</p></div>
+    </section>
+
+    <!-- package -->
+    <section class="panel" id="secPack">
+      <span class="step">Package for the PC</span>
+      <div id="packBody"></div>
+      <button class="btn go wide" data-act="pack">Download the project package (.zip)</button>
+      <p class="note" id="packMsg"></p>
+      <div id="startBox" class="sub" hidden>
+        <h3>Start message for the Claude session</h3>
+        <pre class="msg" id="startMsg"></pre>
+        <button class="btn" data-act="copyStart">Copy the start message</button>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h3>Notes</h3>
+      <label for="notes">Measurements you took, things to remember
+        <textarea id="notes" maxlength="4000"></textarea></label>
+      <p class="fine" id="notesMsg"></p>
+    </section>
+
+    <div class="btns" id="delBox"><button class="btn plain danger" data-act="del1">Delete this project</button></div>
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/exporters/STLExporter.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@jscad/modeling@2.12.5/dist/jscad-modeling.min.js"></script>
+
+<script>
+/* ===== Engine: turns a plan's shape recipe into triangles, and measures them. No DOM. ===== */
+window.Engine=(function(){
+"use strict";
+var D=Math.PI/180;
+function J(){var j=window.jscadModeling;if(!j)throw new Error("the shape library didn't load");return j;}
+function num(v,d){v=Number(v);return isFinite(v)?v:d;}
+function pos(v,what){v=Number(v);if(!isFinite(v)||v<=0)throw new Error(what+" must be more than zero");return v;}
+function v3(a,d){a=Array.isArray(a)?a:[];return [num(a[0],d),num(a[1],d),num(a[2],d)];}
+function seg(n,d){return Math.max(8,Math.min(64,Math.round(num(n,d))));}
+function pts2(list,what){
+  if(!Array.isArray(list)||list.length<3)throw new Error(what+" needs at least three points");
+  var p=list.map(function(q){return [num(q&&q[0],0),num(q&&q[1],0)];}),a=0;
+  for(var i=0;i<p.length;i++){var n=p[(i+1)%p.length];a+=p[i][0]*n[1]-n[0]*p[i][1];}
+  if(a<0)p.reverse();
+  return p;
+}
+function build(node,ctx){
+  if(!node||typeof node!=="object")throw new Error("a shape is missing");
+  if(++ctx.n>ctx.max)throw new Error("the shape has too many pieces");
+  var j=J(),P=j.primitives,B=j.booleans,T=j.transforms,op=String(node.op||"");
+  function kids(list){
+    if(!Array.isArray(list)||!list.length)throw new Error("'"+op+"' needs a list of shapes");
+    return list.map(function(k){return build(k,ctx);});
+  }
+  function copies(n){n=Math.round(num(n,0));if(n<1||n>400)throw new Error("'"+op+"' count must be 1 to 400");ctx.n+=n;if(ctx.n>ctx.max)throw new Error("the shape has too many pieces");return n;}
+  switch(op){
+    case "box":{
+      var s=v3(node.size,0);s.forEach(function(x){pos(x,"box size");});
+      var r=Math.min(num(node.round,0),Math.min(s[0],s[1],s[2])/2-0.01);
+      return r>0.05?P.roundedCuboid({size:s,roundRadius:r,segments:16}):P.cuboid({size:s});}
+    case "sphere":return P.sphere({radius:pos(node.r,"sphere r"),segments:seg(node.seg,40)});
+    case "cylinder":{
+      var cr=pos(node.r,"cylinder r"),h=pos(node.h,"cylinder h"),sg=seg(node.seg,40);
+      if(node.r2!=null&&num(node.r2,cr)!==cr){var r2=Math.max(0.01,num(node.r2,cr));return P.cylinderElliptic({height:h,startRadius:[cr,cr],endRadius:[r2,r2],segments:sg});}
+      var rd=Math.min(num(node.round,0),Math.min(cr,h/2)-0.01);
+      return rd>0.05?P.roundedCylinder({radius:cr,height:h,roundRadius:rd,segments:sg}):P.cylinder({radius:cr,height:h,segments:sg});}
+    case "torus":{
+      var R=pos(node.R,"torus R"),tr=pos(node.r,"torus r");if(tr>=R)throw new Error("torus r must be smaller than R");
+      return P.torus({outerRadius:R,innerRadius:tr,outerSegments:seg(node.seg,40),innerSegments:16});}
+    case "prism":return j.extrusions.extrudeLinear({height:pos(node.h,"prism h")},P.polygon({points:pts2(node.points,"prism")}));
+    case "revolve":{
+      var rp=pts2(node.points,"revolve");rp.forEach(function(q){if(q[0]<0)q[0]=0;});
+      return j.extrusions.extrudeRotate({segments:seg(node.seg,40)},P.polygon({points:rp}));}
+    case "move":return T.translate(v3(node.by,0),build(node.of,ctx));
+    case "rotate":{var d=v3(node.deg,0);return T.rotate([d[0]*D,d[1]*D,d[2]*D],build(node.of,ctx));}
+    case "scale":{var sc=v3(node.by,1);sc.forEach(function(x){pos(x,"scale");});return T.scale(sc,build(node.of,ctx));}
+    case "mirror":{var ax=String(node.axis||"x").toLowerCase();return T.mirror({normal:ax==="y"?[0,1,0]:ax==="z"?[0,0,1]:[1,0,0]},build(node.of,ctx));}
+    case "union":return B.union(kids(node.of));
+    case "intersect":return B.intersect(kids(node.of));
+    case "hull":return j.hulls.hull(kids(node.of));
+    case "subtract":{var base=build(node.from,ctx),cut=kids(node.cut);return B.subtract(base,cut.length>1?B.union(cut):cut[0]);}
+    case "polar":{
+      var n=copies(node.count),g=build(node.of,ctx),a=String(node.axis||"z").toLowerCase(),out=[];
+      for(var i=0;i<n;i++){var t=i*2*Math.PI/n;out.push(i?T.rotate(a==="x"?[t,0,0]:a==="y"?[0,t,0]:[0,0,t],g):g);}
+      return out.length>1?B.union(out):out[0];}
+    case "grid":{
+      var c=v3(node.count,1).map(function(x){return Math.max(1,Math.round(x));}),st=v3(node.step,0);
+      copies(c[0]*c[1]*c[2]);
+      var gg=build(node.of,ctx),o2=[];
+      for(var x=0;x<c[0];x++)for(var y=0;y<c[1];y++)for(var z=0;z<c[2];z++)o2.push(T.translate([x*st[0],y*st[1],z*st[2]],gg));
+      return o2.length>1?B.union(o2):o2[0];}
+    case "onSphere":{
+      var m=copies(node.count),rad=pos(node.r,"onSphere r"),gs=build(node.of,ctx),o3=[],M=j.maths.mat4,ga=Math.PI*(3-Math.sqrt(5));
+      for(var k=0;k<m;k++){
+        var zz=m===1?1:1-2*(k+0.5)/m,rr=Math.sqrt(Math.max(0,1-zz*zz)),th=k*ga,dir=[Math.cos(th)*rr,Math.sin(th)*rr,zz];
+        var turned=T.transform(M.fromVectorRotation(M.create(),[0,0,1],dir),gs);
+        o3.push(T.translate([dir[0]*rad,dir[1]*rad,dir[2]*rad],turned));
+      }
+      return o3.length>1?B.union(o3):o3[0];}
+    default:throw new Error("unknown shape '"+op+"'");
+  }
+}
+/* geometry -> flat triangle list, centred in X and Y, sitting on z = 0 */
+function tessellate(geom){
+  var j=J();
+  if(CFG.gen){try{geom=j.modifiers.generalize({snap:true,triangulate:true},geom);}catch(e){}}
+  var polys=j.geometries.geom3.toPolygons(geom),out=[];
+  for(var i=0;i<polys.length;i++){
+    var v=polys[i].vertices;
+    for(var k=1;k<v.length-1;k++)out.push(v[0][0],v[0][1],v[0][2],v[k][0],v[k][1],v[k][2],v[k+1][0],v[k+1][1],v[k+1][2]);
+  }
+  if(!out.length)throw new Error("the shape came out empty");
+  var p=close(out),b=bounds(p),cx=(b.min[0]+b.max[0])/2,cy=(b.min[1]+b.max[1])/2;
+  for(var q=0;q<p.length;q+=3){p[q]-=cx;p[q+1]-=cy;p[q+2]-=b.min[2];}
+  return p;
+}
+/* Cutting shapes leaves corners that sit part-way along a neighbour's edge, which reads as an open
+   surface. Weld the corners, then split every such edge at the corners lying on it. */
+var CFG={q:1e3,eps2:1e-6,gen:false,fill:true};
+function close(raw){
+  var ids=new Map(),X=[],tris=[],t,e;
+  var Q=CFG.q;
+  function id(i){var k=Math.round(raw[i]*Q)+","+Math.round(raw[i+1]*Q)+","+Math.round(raw[i+2]*Q),v=ids.get(k);if(v===undefined){v=X.length/3;ids.set(k,v);X.push(raw[i],raw[i+1],raw[i+2]);}return v;}
+  for(t=0;t<raw.length;t+=9){var a=id(t),b=id(t+3),c=id(t+6);if(a!==b&&b!==c&&a!==c)tris.push(a,b,c);}
+  var N=X.length/3,bb=bounds(X),cell=Math.max(0.5,Math.max(bb.size[0],bb.size[1],bb.size[2])/60),EPS2=CFG.eps2;
+  function ck(v){return Math.floor(v/cell);}
+  for(var pass=0;pass<8;pass++){
+    var cnt=new Map();
+    for(t=0;t<tris.length;t+=3)for(e=0;e<3;e++){var k1=tris[t+e]*N+tris[t+(e+1)%3];cnt.set(k1,(cnt.get(k1)||0)+1);}
+    var grid=new Map(),seen=new Set(),any=false;
+    cnt.forEach(function(n,key){
+      var u=Math.floor(key/N),w=key-u*N;
+      if(n===(cnt.get(w*N+u)||0))return;
+      any=true;
+      [u,w].forEach(function(v){
+        if(seen.has(v))return;seen.add(v);
+        var g=ck(X[v*3])+","+ck(X[v*3+1])+","+ck(X[v*3+2]),l=grid.get(g);if(!l){l=[];grid.set(g,l);}l.push(v);
+      });
+    });
+    if(!any)break;
+    var next=[],changed=false;
+    for(t=0;t<tris.length;t+=3){
+      var done=false;
+      for(e=0;e<3&&!done;e++){
+        var p0=tris[t+e],p1=tris[t+(e+1)%3],p2=tris[t+(e+2)%3];
+        if((cnt.get(p0*N+p1)||0)===(cnt.get(p1*N+p0)||0))continue;
+        var ax=X[p0*3],ay=X[p0*3+1],az=X[p0*3+2],dx=X[p1*3]-ax,dy=X[p1*3+1]-ay,dz=X[p1*3+2]-az,L2=dx*dx+dy*dy+dz*dz,on=[];
+        if(L2<1e-9)continue;
+        for(var gx=ck(Math.min(ax,ax+dx)-0.01);gx<=ck(Math.max(ax,ax+dx)+0.01);gx++)
+        for(var gy=ck(Math.min(ay,ay+dy)-0.01);gy<=ck(Math.max(ay,ay+dy)+0.01);gy++)
+        for(var gz=ck(Math.min(az,az+dz)-0.01);gz<=ck(Math.max(az,az+dz)+0.01);gz++){
+          var l=grid.get(gx+","+gy+","+gz);if(!l)continue;
+          for(var q=0;q<l.length;q++){
+            var v=l[q];if(v===p0||v===p1||v===p2)continue;
+            var px=X[v*3]-ax,py=X[v*3+1]-ay,pz=X[v*3+2]-az,s=(px*dx+py*dy+pz*dz)/L2;
+            if(s<=1e-6||s>=1-1e-6)continue;
+            var ex=px-s*dx,ey=py-s*dy,ez=pz-s*dz;
+            if(ex*ex+ey*ey+ez*ez<EPS2)on.push([s,v]);
+          }
+        }
+        if(!on.length)continue;
+        on.sort(function(m,n){return m[0]-n[0];});
+        var prev=p0;
+        for(var o=0;o<on.length;o++){if(on[o][1]!==prev){next.push(prev,on[o][1],p2);prev=on[o][1];}}
+        next.push(prev,p1,p2);
+        done=true;changed=true;
+      }
+      if(!done)next.push(tris[t],tris[t+1],tris[t+2]);
+    }
+    tris=next;
+    if(!changed)break;
+  }
+  /* whatever is still open is a pinhole: walk each small loop of unmatched edges and cap it */
+  if(CFG.fill){
+    var c2=new Map(),need=new Map(),caps=0;
+    for(t=0;t<tris.length;t+=3)for(e=0;e<3;e++){var k2=tris[t+e]*N+tris[t+(e+1)%3];c2.set(k2,(c2.get(k2)||0)+1);}
+    c2.forEach(function(n,key){
+      var u=Math.floor(key/N),w=key-u*N,miss=n-(c2.get(w*N+u)||0);
+      for(var i=0;i<miss;i++){var l=need.get(w);if(!l){l=[];need.set(w,l);}l.push(u);}   /* a w->u edge is missing */
+    });
+    need.forEach(function(lst,start){
+      while(lst.length&&caps<500){
+        var loop=[start],at=lst.pop(),ok=false;
+        while(loop.length<12){
+          if(at===start){ok=true;break;}
+          loop.push(at);
+          var nx=need.get(at);if(!nx||!nx.length)break;
+          at=nx.pop();
+        }
+        if(ok&&loop.length>=3){for(var f=1;f<loop.length-1;f++)tris.push(loop[0],loop[f],loop[f+1]);caps++;}
+      }
+    });
+  }
+  var p=new Float32Array(tris.length*3);
+  for(t=0;t<tris.length;t++){p[t*3]=X[tris[t]*3];p[t*3+1]=X[tris[t]*3+1];p[t*3+2]=X[tris[t]*3+2];}
+  return p;
+}
+function bounds(p){
+  var mn=[Infinity,Infinity,Infinity],mx=[-Infinity,-Infinity,-Infinity];
+  for(var i=0;i<p.length;i+=3)for(var a=0;a<3;a++){var v=p[i+a];if(v<mn[a])mn[a]=v;if(v>mx[a])mx[a]=v;}
+  return {min:mn,max:mx,size:[mx[0]-mn[0],mx[1]-mn[1],mx[2]-mn[2]]};
+}
+/* what the readiness check will ask about, measured here first */
+function measure(p){
+  var b=bounds(p),ids=new Map(),edges=new Map(),vol=0,contact=0,tris=p.length/9;
+  function id(i){var k=Math.round(p[i]*1e3)+","+Math.round(p[i+1]*1e3)+","+Math.round(p[i+2]*1e3),v=ids.get(k);if(v===undefined){v=ids.size;ids.set(k,v);}return v;}
+  for(var t=0;t<p.length;t+=9){
+    var a=id(t),bb=id(t+3),c=id(t+6),tri=[a,bb,c];
+    for(var e=0;e<3;e++){var u=tri[e],w=tri[(e+1)%3];if(u===w)continue;var key=u<w?u+"_"+w:w+"_"+u;edges.set(key,(edges.get(key)||0)+(u<w?1:-1)+1000);}
+    var ax=p[t],ay=p[t+1],az=p[t+2],bx=p[t+3],by=p[t+4],bz=p[t+5],cx=p[t+6],cy=p[t+7],cz=p[t+8];
+    vol+=(ax*(by*cz-bz*cy)-ay*(bx*cz-bz*cx)+az*(bx*cy-by*cx))/6;
+    if(az<0.02&&bz<0.02&&cz<0.02)contact+=Math.abs((bx-ax)*(cy-ay)-(cx-ax)*(by-ay))/2;
+  }
+  var open=0;edges.forEach(function(v){if(v!==2000)open++;});   /* closed = each edge used once each way */
+  return {size:b.size,tris:tris,openEdges:open,volume:Math.abs(vol),contact:contact};
+}
+function make(model){return tessellate(build(model,{n:0,max:3000}));}
+return {make:make,measure:measure,bounds:bounds,cfg:CFG};
+})();
+</script>
+
+<script>
+(function(){
+"use strict";
+/* SERVER starts as the claude.ai connector; if the account has none, the page switches once to the hi3d server on the viewer's own PC */
+var SERVER="hi3d",PC_SERVER="host:hi3d",usingPc=false;
+var NO_CONNECTOR={server_not_connected:1,server_not_found:1,selection_required:1};
+var BED=220,EDGE=15;
+var SLOTS=["Front","Back","Left","Right"];
+var PRINT_WORDS="single solid object, whole object in frame, plain white background, no thin or floating parts";
+/* fallback lists; replaced at load by what hi3d itself reports, so renamed options can't strand the tool */
+var QUALITY={"v3.0":[["quality","High quality"],["flash","Flash (fastest)"],["master","Master (costs more)"]],
+             "v2.1":[["quality","High quality"],["flash","Flash (fastest)"]],
+             "v2.0":[["quality","High quality"],["balanced","Balanced"]]};
+var QLABEL={quality:"High quality",high_quality:"High quality",standard:"High quality",balanced:"Balanced",flash:"Flash (fastest)",fast:"Fast",master:"Master (costs more)"};
+var QRANK={quality:0,high_quality:0,standard:0,balanced:1,flash:2,fast:2,master:9};
+var STAGE_LABEL={idea:"Idea",planned:"Planned",shaped:"Shape ready",packaged:"Packaged"};
+
+var PLAN_RULES=[
+"You are the design planner inside a phone tool for a home 3D-printing workshop. Turn the idea into a build plan.",
+"Printer: Flashforge AD5X, 0.4 mm nozzle, bed 220 x 220 x 220 mm, up to 4 filaments. All numbers you give are millimetres.",
+"",
+"House rules. Each one cost a failed print, so plan around them:",
+"- Parts stay 15 mm plus the brim away from the bed edge. With a 5 mm brim a part's footprint must fit 180 x 180 mm. Split anything bigger into parts.",
+"- Printed slip fits get at least 0.5 mm clearance per side. A bridged opening prints about 1 mm shorter than modelled.",
+"- Any two parts that mate need a small fit-test piece before the real plate. Say so in risks.",
+"- The first layer needs real flat area on the plate. A part that would touch the bed at a point or a line needs a flat, a split into halves, or supports. Decide which and say why.",
+"- PLA by default. PETG only for heat, outdoors or toughness; small tall PETG parts string.",
+"- If there is a second colour, start it low in the part.",
+"- Keep meshes light.",
+"",
+"Pick the route. \"parametric\": the object can be described with measurements and simple solids (balls, brackets, clips, boxes, knobs, holders, stands, adapters). \"sculpt\": organic or character shapes (figurines, animals, faces), which go to an image-to-3D service instead.",
+"When the real object has standard dimensions, use them and list them in assumptions. Never invent a measurement that depends on the user's own item; put it in questions instead and use a clearly labelled placeholder.",
+"",
+"Reply with only one JSON object, no other text:",
+"{\"name\": short title, \"folder\": PascalCase folder name with no spaces,",
+" \"summary\": two sentences on what will be made and how it prints,",
+" \"route\": \"parametric\" or \"sculpt\", \"route_why\": one sentence,",
+" \"dimensions\": [{\"label\": string, \"mm\": number}],",
+" \"assumptions\": [string], \"questions\": [up to 4 strings the user must answer], \"risks\": [string],",
+" \"print\": {\"material\": string, \"material_why\": string, \"layer_mm\": number, \"walls\": number, \"infill_pct\": number, \"supports\": string, \"brim_mm\": number, \"orientation\": string, \"colours\": [string]},",
+" \"parts\": [{\"name\": string, \"qty\": number, \"model\": SHAPE}],   parametric route only, each part in the orientation it prints, one entry per distinct part",
+" \"hi3d_prompt\": always fill this in, on both routes: one to three sentences on how the finished object looks (overall shape, colours, surface details, style), written for an artist who will draw it from the front, back, left and right. No measurements and no printing terms}",
+"",
+"SHAPE language. Millimetres, Z is up, every primitive is centred on the origin unless it says otherwise:",
+"{\"op\":\"box\",\"size\":[x,y,z],\"round\":r}            round is optional",
+"{\"op\":\"sphere\",\"r\":R}",
+"{\"op\":\"cylinder\",\"r\":R,\"h\":H,\"r2\":topR,\"round\":r}  axis along Z; r2 makes a cone; r2 and round optional",
+"{\"op\":\"torus\",\"R\":ringRadius,\"r\":tubeRadius}     ring lies flat in XY",
+"{\"op\":\"prism\",\"points\":[[x,y],...],\"h\":H}        outline extruded from z=0 up to H",
+"{\"op\":\"revolve\",\"points\":[[radius,z],...]}        closed profile spun around Z",
+"{\"op\":\"move\",\"by\":[x,y,z],\"of\":SHAPE}  {\"op\":\"rotate\",\"deg\":[x,y,z],\"of\":SHAPE}  {\"op\":\"scale\",\"by\":[x,y,z],\"of\":SHAPE}  {\"op\":\"mirror\",\"axis\":\"x\",\"of\":SHAPE}",
+"{\"op\":\"union\",\"of\":[SHAPE,...]}  {\"op\":\"subtract\",\"from\":SHAPE,\"cut\":[SHAPE,...]}  {\"op\":\"intersect\",\"of\":[SHAPE,...]}  {\"op\":\"hull\",\"of\":[SHAPE,...]}",
+"{\"op\":\"polar\",\"count\":N,\"axis\":\"z\",\"of\":SHAPE}     N copies spun evenly around an axis through the origin",
+"{\"op\":\"grid\",\"count\":[nx,ny,nz],\"step\":[dx,dy,dz],\"of\":SHAPE}",
+"{\"op\":\"onSphere\",\"count\":N,\"r\":R,\"of\":SHAPE}     N copies spread evenly over a sphere of radius R. Author SHAPE at the origin pointing along +Z; each copy is turned to point outward. Use it for holes or bumps all over a ball.",
+"Cutters must overshoot the surface they cut by 0.5 mm. Use only these ops. Keep the recipe compact: patterns instead of long lists.",
+"",
+"Keep it short so it comes back quickly: one plain sentence per text field, at most 5 assumptions, 3 questions and 5 risks."
+].join("\n");
+
+var mcp=null,db=null,dl=null,sample=null;
+var S={projects:[],cur:null,balance:null,loaded:false};
+var rt=newRt();
+function newRt(){return {quote:{},task:{},timers:{},deferred:{},pollErr:{},images:[],recent:null,busy:false,parts:null,buildErr:null,planCtl:null};}
+
+function $(s){return document.querySelector(s);}
+function esc(v){return String(v==null?"":v).replace(/[&<>"']/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];});}
+function sleep(ms){return new Promise(function(r){setTimeout(r,ms);});}
+function cur(){return byId(S.cur);}
+function byId(id){for(var i=0;i<S.projects.length;i++)if(S.projects[i].id===id)return S.projects[i];return null;}
+function fmtDate(ms){try{return new Date(ms).toLocaleDateString(undefined,{month:"short",day:"numeric",year:"numeric"});}catch(e){return "";}}
+function fmtTime(iso){try{return new Date(iso).toLocaleString(undefined,{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"});}catch(e){return "";}}
+function inch(mm){return (mm/25.4).toFixed(2);}
+function planOf(p){if(!p||!p.planJson)return null;if(p._pj!==p.planJson){try{p._plan=JSON.parse(p.planJson);}catch(e){p._plan=null;}p._pj=p.planJson;}return p._plan;}
+function routeOf(p){var pl=planOf(p);return p.route||(pl&&pl.route==="sculpt"?"sculpt":"parametric");}
+function folderOf(p){var pl=planOf(p);var f=String((pl&&pl.folder)||p.name||"Project").replace(/[^A-Za-z0-9]+/g,"");return f.slice(0,40)||"Project";}
+function arr(v){return Array.isArray(v)?v:[];}
+
+/* ---------- hi3d calls ---------- */
+function call(tool,input){return mcp.callTool(SERVER,tool,input||{},{cache:false});}
+/* reads only: one retry, and only when the error says a retry can work */
+async function read(tool,input){
+  try{return await call(tool,input);}
+  catch(e){
+    if(e&&e.retryable){await sleep(Math.min(e.retryAfterMs||(1200+Math.random()*1500),60000));return await call(tool,input);}
+    throw e;
+  }
+}
+function payloadOf(r){
+  var p=r&&r.payload;
+  if(typeof p==="string"){try{p=JSON.parse(p);}catch(e){p=null;}}
+  if(!p||typeof p!=="object"){
+    var c=(r&&r.content)||[];
+    for(var i=0;i<c.length;i++){if(c[i].type==="text"){try{p=JSON.parse(c[i].text);break;}catch(e){}}}
+  }
+  return (p&&typeof p==="object")?p:{};
+}
+function imagesOf(r){
+  return ((r&&r.content)||[]).filter(function(b){return b.type==="image"&&b.data;})
+    .map(function(b){return "data:"+(b.mimeType||"image/png")+";base64,"+b.data;});
+}
+var NOT_SENT={needs_reauth:1,server_not_connected:1,selection_required:1,server_not_found:1,not_in_manifest:1,blocked_by_policy:1,approval_required:1,consent_required:1,not_granted:1,capability_disabled:1,capability_removed:1,bad_request:1,transform_error:1,self_only:1};
+function why(e){
+  var c=e&&e.code;
+  switch(c){
+    case "needs_reauth":return "hi3d needs reconnecting. In Claude, open Settings, then Connectors, and reconnect hi3d.";
+    case "server_not_connected":case "server_not_found":case "selection_required":return "hi3d isn't connected for this account. Add it in Claude under Settings, then Connectors.";
+    case "not_in_manifest":case "approval_required":case "consent_required":return "This page isn't allowed to use hi3d yet. Allow hi3d in this page's Permissions menu, then try again.";
+    case "blocked_by_policy":return "Your organisation blocks this hi3d action.";
+    case "rate_limited":return "Too many requests. Wait a few seconds and try again.";
+    case "server_unavailable":return "hi3d didn't answer in time.";
+    case "not_granted":case "capability_disabled":case "capability_removed":return "Connector access isn't available in this view. Open the page in Claude.";
+    case "tool_error":return "hi3d refused: "+String(e.message||"no reason given").slice(0,240);
+    default:return "Couldn't reach hi3d"+(e&&e.message?" ("+String(e.message).slice(0,160)+")":"")+".";
+  }
+}
+
+/* ---------- balance ---------- */
+function showBalance(){ $("#bal").textContent=!mcp?"hi3d off":S.balance==null?"hi3d —":"hi3d "+S.balance+" pts"+(usingPc?" (PC)":""); }
+async function refreshBalance(){
+  if(!mcp)return;
+  try{var p=payloadOf(await read("get_balance"));if(typeof p.available_points==="number"){S.balance=p.available_points;showBalance();banner("");}}
+  catch(e){
+    if(!usingPc&&e&&NO_CONNECTOR[e.code]){usingPc=true;SERVER=PC_SERVER;return refreshBalance();}
+    $("#bal").textContent="hi3d ?";
+    banner(usingPc&&e&&NO_CONNECTOR[e.code]
+      ?"Your Claude account has no hi3d connector, and the hi3d connection on your PC only answers when this tool is open inside the Claude desktop app on that PC. Planning and building from measurements still work here."
+      :why(e)+" Tap the hi3d pill to try again.");
+  }
+}
+function banner(msg){var b=$("#banner");if(!msg){b.hidden=true;return;}b.textContent=msg;b.hidden=false;}
+
+/* ---------- storage ---------- */
+var writeChain=Promise.resolve();
+function saveFor(id,patch){
+  var p=byId(id);if(p)Object.assign(p,patch);
+  if(!db)return Promise.resolve();
+  writeChain=writeChain.then(function(){return db.doc("projects/"+id).update(Object.assign({updated:Date.now()},patch));})
+    .catch(function(e){banner("Couldn't save that change"+(e&&e.code==="quota_exceeded"?": storage is full.":". Check your connection."));});
+  return writeChain;
+}
+function subscribe(){
+  var t=setTimeout(function(){ $("#plistNote").textContent="Can't reach your saved projects yet. Still trying…"; },10000);
+  db.collection("projects").onSnapshot(function(snap){
+    if(!snap.metadata.fromCache)clearTimeout(t);
+    var old=S.projects;
+    S.projects=snap.docs.map(function(d){return Object.assign({id:d.id},d.data());});
+    S.loaded=true;
+    if(S.cur&&!cur()){var mine=old.filter(function(x){return x.id===S.cur;})[0];if(mine&&snap.metadata.fromCache)S.projects.push(mine);else{S.cur=null;showList();}}
+    if(!S.cur)renderList();
+  },function(e){
+    clearTimeout(t);S.loaded=true;
+    $("#plistNote").textContent="Saved projects aren't available in this view. Anything you start now won't be kept.";
+    db=null;renderList();
+  });
+}
+
+/* ---------- list view ---------- */
+function showList(){stopPolls();if(rt.planCtl)rt.planCtl.abort();S.cur=null;$("#projView").hidden=true;$("#listView").hidden=false;renderList();window.scrollTo(0,0);}
+function renderList(){
+  var list=S.projects.slice().sort(function(a,b){return (b.created||0)-(a.created||0);});
+  $("#plist").innerHTML=list.map(function(p){
+    return '<li><button class="pitem" data-act="open" data-id="'+esc(p.id)+'"><span><b>'+esc(p.name||"Untitled")+'</b><small>'+esc(fmtDate(p.created))+'</small></span><span class="chip">'+esc(STAGE_LABEL[p.stage]||"Idea")+'</span></button></li>';
+  }).join("");
+  var n=$("#plistNote");
+  if(!S.loaded)n.textContent="Loading your projects…";
+  else if(!list.length)n.textContent="No projects yet. Type an idea above. Each project keeps its plan, its shape and its package, on this phone and on the PC.";
+  else n.textContent="";
+}
+async function createProject(){
+  var idea=$("#newIdea").value.trim();
+  if(!idea){$("#newIdea").focus();return;}
+  var id="p"+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
+  var name=idea.replace(/^(i\s+would\s+like\s+to|i\s+want\s+to|i'd\s+like\s+to|please)\s+(create|make|print|build|design)?\s*/i,"").replace(/^(an?|the)\s+/i,"").slice(0,50)||idea.slice(0,50);
+  name=name.charAt(0).toUpperCase()+name.slice(1);
+  var doc={name:name,created:Date.now(),updated:Date.now(),stage:"idea",idea:idea,planJson:"",route:"",h3:"idea",prompt:"",imageTaskId:null,chosen:[],modelTaskId:null,modelPageUrl:null,notes:""};
+  S.projects.push(Object.assign({id:id},doc));
+  $("#newIdea").value="";
+  if(db){try{await db.doc("projects/"+id).set(doc);}catch(e){banner("Couldn't save the new project. It will be lost when you leave.");}}
+  openProject(id);
+  askPlan("");
+}
+
+/* ---------- project view ---------- */
+function openProject(id){
+  stopPolls();if(rt.planCtl)rt.planCtl.abort();S.cur=id;rt=newRt();
+  var p=cur();if(!p){showList();return;}
+  $("#listView").hidden=true;$("#projView").hidden=false;
+  $("#notes").value=p.notes||"";$("#notesMsg").textContent="";
+  $("#change").value=p.pending&&p.planJson?p.pending:"";$("#packMsg").textContent="";$("#startBox").hidden=true;
+  $("#planMsg").className="note";$("#planMsg").textContent=p.pendingAt&&!p.pending&&!p.planJson?"The plan didn't finish last time. Tap Plan it with Claude.":p.pending&&p.planJson?"Your last change didn't finish. It is back in the box: tap Update the plan.":"";
+  setImgModel(p.imgModel);
+  $("#recentBody").innerHTML="";$("#suggestMsg").textContent="";$("#suggestBtn").disabled=false;
+  $("#delBox").innerHTML='<button class="btn plain danger" data-act="del1">Delete this project</button>';
+  clearViewer();$("#glbFile").value="";
+  fillQuality();
+  var pl=planOf(p);
+  $("#prompt").value=p.prompt||(pl&&pl.hi3d_prompt)||"";
+  renderAll();
+  window.scrollTo(0,0);
+  if(mcp){ if(p.imageTaskId)poll("img"); if(p.modelTaskId)poll("model"); }
+  if(routeOf(p)==="parametric"&&pl)buildShape();
+}
+function setImgModel(m){
+  var sel=$("#imgModel");
+  if(m&&[].some.call(sel.options,function(o){return o.value===m;}))sel.value=m;
+}
+/* ask hi3d what it offers today: image models that can draw four views, and the quality levels per version */
+async function loadCaps(){
+  if(!mcp)return;
+  try{
+    var c=payloadOf(await read("get_capabilities"));
+    var models=c.image_tasks&&c.image_tasks.multi_view_models;
+    if(Array.isArray(models)&&models.length){
+      var sel=$("#imgModel"),keep=sel.value;
+      sel.innerHTML=models.map(function(m){return '<option>'+esc(m)+'</option>';}).join("");
+      setImgModel(keep);
+    }
+    if(c.versions&&typeof c.versions==="object"){
+      var q={};
+      Object.keys(c.versions).forEach(function(v){
+        var l=(Array.isArray(c.versions[v])?c.versions[v]:[]).slice().sort(function(a,b){return (QRANK[a]==null?5:QRANK[a])-(QRANK[b]==null?5:QRANK[b]);});
+        if(l.length)q[v]=l.map(function(t){return [t,QLABEL[t]||t];});
+      });
+      var vs=Object.keys(q);
+      if(vs.length){
+        QUALITY=q;
+        var vsel=$("#mVersion"),kv=vsel.value;
+        vsel.innerHTML=vs.map(function(v,i){return '<option value="'+esc(v)+'">'+esc(v)+(i===0?" (newest)":"")+'</option>';}).join("");
+        if(vs.indexOf(kv)>=0)vsel.value=kv;
+        fillQuality();rt.quote.model=null;if(S.cur)renderQuote("model");
+      }
+    }
+  }catch(e){}
+}
+function fillQuality(){
+  var v=$("#mVersion").value;
+  $("#mQuality").innerHTML=(QUALITY[v]||[["quality","High quality"]]).map(function(q){return '<option value="'+q[0]+'">'+q[1]+'</option>';}).join("");
+}
+function renderAll(){renderHead();renderPlan();renderRoute();renderQuote("img");renderViews();renderModel();renderFiles();renderPack();}
+function renderHead(){
+  var p=cur();if(!p)return;
+  $("#pName").textContent=p.name||"Untitled";
+  $("#pMeta").textContent="Created "+fmtDate(p.created)+" · folder name "+folderOf(p);
+  var at={idea:0,planned:1,shaped:2,packaged:3}[p.stage]||0;
+  $("#steps").innerHTML=["Idea","Plan","Shape","Package"].map(function(s,i){
+    return '<li class="'+(i<at||p.stage==="packaged"?"done":i===at?"now":"")+'">'+s+'</li>';}).join("");
+}
+
+/* ---------- plan (Claude) ---------- */
+function list(title,items){items=arr(items).filter(Boolean);return items.length?'<div><h3>'+title+'</h3><ul>'+items.map(function(x){return '<li>'+esc(x)+'</li>';}).join("")+'</ul></div>':"";}
+function renderPlan(){
+  var p=cur();if(!p)return;
+  $("#ideaText").textContent="“"+(p.idea||p.name||"")+"”";
+  var pl=planOf(p),h="";
+  if(!pl){
+    h=rt.planBusy?"":sample?'<p class="note">No plan yet.</p><button class="btn go" data-act="plan">Plan it with Claude</button>'
+      :window.STANDALONE?'<p class="note bad">Planning is switched off, so there is no plan yet. Ask a parent to tap Parent setup at the top.</p>'
+      :'<p class="note bad">Claude isn\'t available in this view, so there is no automatic plan. You can still sculpt with hi3d below, or open this page in Claude.</p>';
+    $("#planBody").innerHTML=h;$("#planAsk").hidden=true;return;
+  }
+  h+='<p>'+esc(pl.summary||"")+'</p>';
+  var dims=arr(pl.dimensions).filter(function(d){return d&&isFinite(Number(d.mm));});
+  if(dims.length)h+='<div><h3>Size</h3><table class="kv">'+dims.map(function(d){return '<tr><th>'+esc(d.label)+'</th><td>'+inch(Number(d.mm))+' in ('+Number(d.mm)+' mm)</td></tr>';}).join("")+'</table></div>';
+  var pr=pl.print||{},rows=[["Material",pr.material],["Why",pr.material_why],["Layer height",pr.layer_mm!=null?pr.layer_mm+" mm":""],["Walls",pr.walls],["Infill",pr.infill_pct!=null?pr.infill_pct+"%":""],["Supports",pr.supports],["Brim",pr.brim_mm!=null?pr.brim_mm+" mm":""],["Orientation",pr.orientation],["Colours",arr(pr.colours).join(", ")]]
+    .filter(function(r){return r[1]!==undefined&&r[1]!==null&&r[1]!=="";});
+  if(rows.length)h+='<div><h3>Print settings to start from</h3><table class="kv">'+rows.map(function(r){return '<tr><th>'+r[0]+'</th><td>'+esc(r[1])+'</td></tr>';}).join("")+'</table><p class="fine">A starting point. The real settings are set and checked at the ready-to-slice gate on the PC.</p></div>';
+  h+=list("Questions for you",pl.questions)+list("Assumed",pl.assumptions)+list("Watch for",pl.risks);
+  $("#planBody").innerHTML=h;$("#planAsk").hidden=!sample;
+}
+function sampleWhy(e){
+  switch(e&&e.code){
+    case "cancelled":return "";
+    case "not_granted":case "sampling_disabled":case "not_declared":case "capability_disabled":case "capability_removed":return "Claude isn't allowed for this page in this view.";
+    case "rate_limited":return e.reason==="usage_limit"?"You've reached your Claude usage limit. Try again later.":"Claude is busy. Try again in a minute.";
+    case "session_expired":return "Sign in to Claude again, then retry.";
+    case "refused":return "Claude declined that idea as written. Reword it and try again.";
+    case "invalid_json":case "empty_completion":return "Claude's answer didn't come back as a usable plan. Try again, or ask for something simpler.";
+    case "prompt_too_large":return "That's too much text for one request. Shorten it.";
+    case "bad_key":return "Planning is switched off because the key isn't working. Ask a parent to open Parent setup and update it.";
+    case "bad_request":return "Claude couldn't take that request. Ask a parent to check Parent setup. ("+String(e.message||"").slice(0,140)+")";
+    default:return "Couldn't reach Claude"+(e&&e.code?" ("+e.code+")":"")+". Your text is still in the box; try again.";
+  }
+}
+async function askPlan(change){
+  var p=cur();if(!p||rt.planBusy)return;
+  if(!sample){renderPlan();return;}
+  var my=rt,pid=p.id,old=planOf(p);
+  var input=PLAN_RULES+"\n\nTHE IDEA, in the user's words:\n"+String(p.idea||p.name).slice(0,1500)+
+    (p.notes?"\n\nThe user's own notes and measurements:\n"+String(p.notes).slice(0,2000):"")+
+    (old?"\n\nTHE CURRENT PLAN:\n"+JSON.stringify(old).slice(0,60000)+"\n\nCHANGE IT AS FOLLOWS and return the whole plan again:\n"+String(change||"Check it and improve it.").slice(0,2000):"");
+  my.planBusy=true;my.planCtl=new AbortController();my.leftScreen=document.hidden;my.gotText=false;
+  var t0=Date.now(),lock=null;
+  function clock(){var sec=Math.round((Date.now()-t0)/1000);return Math.floor(sec/60)+":"+("0"+sec%60).slice(-2);}
+  function status(){if(rt===my&&my.planBusy&&!my.gotText)$("#planMsg").textContent="Claude is thinking… "+clock()+". Keep this app on screen until it finishes.";}
+  $("#stopPlan").hidden=false;$("#planMsg").className="note";status();
+  var tick=setInterval(status,1000);
+  try{if(navigator.wakeLock)navigator.wakeLock.request("screen").then(function(l){lock=l;if(!my.planBusy)l.release();},function(){});}catch(e){}
+  /* remember the request with the project, so an interrupted change can be picked up again */
+  saveFor(pid,{pending:String(change||"").slice(0,2000),pendingAt:Date.now()});
+  renderPlan();
+  try{
+    var plan=await sample.json(input,{cache:false,signal:my.planCtl.signal,onText:function(u){my.gotText=true;if(rt===my)$("#planMsg").textContent="Writing the plan… "+u.text.length+" characters. Keep this app on screen.";}});
+    if(!plan||typeof plan!=="object"||Array.isArray(plan))throw {code:"invalid_json"};
+    var patch={planJson:JSON.stringify(plan),stage:"planned",route:"",pending:"",pendingAt:0};
+    if(plan.name)patch.name=String(plan.name).slice(0,80);
+    await saveFor(pid,patch);
+    if(rt===my){
+      my.planBusy=false;my.parts=null;my.buildErr=null;
+      $("#planMsg").textContent="";$("#change").value="";
+      if(!$("#prompt").value&&plan.hi3d_prompt)$("#prompt").value=String(plan.hi3d_prompt).slice(0,1800);
+      renderAll();
+      if(routeOf(cur())==="parametric")buildShape();
+    }
+  }catch(e){
+    my.planBusy=false;
+    if(e&&e.code==="cancelled")saveFor(pid,{pending:"",pendingAt:0});
+    if(rt===my){
+      var m=sampleWhy(e),lost=!(e&&e.code)||e.code==="upstream_error";
+      if(lost&&my.leftScreen)m="It stopped because this app left the screen while Claude was working ("+clock()+" in). Nothing was lost. Keep the app open and tap "+(old?"Update the plan":"Plan it with Claude")+" again.";
+      $("#planMsg").className="note"+(m?" bad":"");$("#planMsg").textContent=m;renderPlan();
+    }
+  }
+  clearInterval(tick);
+  try{if(lock)lock.release();}catch(e){}
+  if(rt===my)$("#stopPlan").hidden=true;
+}
+
+/* ---------- route ---------- */
+function renderRoute(){
+  var p=cur();if(!p)return;
+  var r=routeOf(p),pl=planOf(p);
+  $("#routeBtns").innerHTML='<button class="btn'+(r==="parametric"?" on":"")+'" data-act="route" data-r="parametric">Build from measurements</button><button class="btn'+(r==="sculpt"?" on":"")+'" data-act="route" data-r="sculpt">Sculpt with hi3d</button>';
+  $("#routeWhy").textContent=pl&&pl.route_why?"Claude suggests "+(pl.route==="sculpt"?"sculpting":"measurements")+": "+pl.route_why:"";
+  $("#routeParam").hidden=r!=="parametric";$("#routeSculpt").hidden=r!=="sculpt";
+  renderParam();
+}
+
+/* ---------- suggested wording for hi3d ---------- */
+function localPrompt(p,pl){
+  var bits=[(pl&&pl.name)||p.name||""],whole=String((pl&&pl.summary)||""),sum=(whole.match(/^.*?[.!?](?=\s|$)/)||[whole])[0];
+  if(sum)bits.push(sum);
+  var cols=arr(pl&&pl.print&&pl.print.colours).join(", ");if(cols)bits.push("Colours: "+cols+".");
+  if(!sum&&p.idea)bits.push(p.idea);
+  return bits.filter(Boolean).join(". ").replace(/\.\./g,".").slice(0,600);
+}
+function setPrompt(text,pid,note){
+  if(S.cur!==pid)return;
+  $("#prompt").value=String(text).slice(0,1800);
+  rt.quote.img=null;renderQuote("img");
+  saveFor(pid,{prompt:$("#prompt").value});
+  $("#suggestMsg").textContent=note;
+}
+/* fills the hi3d description from the plan: the plan's own wording if it has one, else a quick ask, else built from the plan's text */
+async function suggestPrompt(fresh){
+  var p=cur();if(!p||rt.suggesting)return;
+  var pl=planOf(p),pid=p.id,my=rt;
+  if(!fresh&&pl&&pl.hi3d_prompt){setPrompt(pl.hi3d_prompt,pid,"Suggested from the plan. Edit it freely before you get a quote.");return;}
+  if(!sample){setPrompt(localPrompt(p,pl),pid,"Built from the plan's own words. Edit it before you get a quote.");return;}
+  my.suggesting=true;$("#suggestBtn").disabled=true;$("#suggestMsg").textContent="Writing a suggestion…";
+  try{
+    var r=await sample("Write a description of an object for an image generator. The generator will draw the object from the front, back, left and right so a 3D model can be built from the drawings.\n"+
+      "Describe only how the finished, assembled object looks: overall shape, proportions, colours, surface details and style. One to three sentences, under 60 words. No measurements, no 3D printing terms, and no mention of seams, halves, supports or how it is made. Reply with only the description.\n\n"+
+      "Object: "+((pl&&pl.name)||p.name||"")+"\nIdea in the owner's words: "+String(p.idea||"").slice(0,600)+
+      (pl&&pl.summary?"\nPlan summary: "+String(pl.summary).slice(0,600):"")+
+      (pl&&pl.print&&arr(pl.print.colours).length?"\nColours: "+arr(pl.print.colours).join(", "):"")+
+      (p.notes?"\nOwner's notes: "+String(p.notes).slice(0,400):""),
+      {modelTier:"quick",cache:false});
+    var t=String(r&&r.text||"").trim().replace(/^["']|["']$/g,"");
+    if(!t)throw {code:"empty_completion"};
+    if(rt===my)setPrompt(t,pid,"Suggested from the plan. Edit it freely before you get a quote.");
+  }catch(e){
+    if(rt===my){
+      if($("#prompt").value.trim())$("#suggestMsg").textContent="Claude couldn't write one just now. Your wording is unchanged.";
+      else setPrompt(localPrompt(p,pl),pid,"Claude couldn't write one just now, so this is built from the plan's own words. Edit it before you get a quote.");
+    }
+  }
+  my.suggesting=false;if(rt===my)$("#suggestBtn").disabled=false;
+}
+
+/* ---------- parametric shape ---------- */
+function flag(bad,text){return '<td'+(bad?' class="flag"':'')+'>'+text+'</td>';}
+function checksFor(part,brim){
+  var m=part.m,s=m.size,lim=BED-2*(EDGE+brim);
+  return [
+    ["Size",false,inch(s[0])+" × "+inch(s[1])+" × "+inch(s[2])+" in ("+s[0].toFixed(1)+" × "+s[1].toFixed(1)+" × "+s[2].toFixed(1)+" mm)"],
+    ["Fits the 220 mm bed",s[0]>BED||s[1]>BED||s[2]>BED,(s[0]>BED||s[1]>BED||s[2]>BED)?"No. Too big for the AD5X.":"Yes"],
+    ["Edge margin, 15 mm + "+brim+" mm brim",s[0]>lim||s[1]>lim,(s[0]>lim||s[1]>lim)?"Footprint is over "+lim+" mm. Split it or shrink it.":"Clear"],
+    ["Touching the plate",m.contact<60,(m.contact/645.16).toFixed(2)+" sq in ("+Math.round(m.contact)+" mm²)"+(m.contact<60?". Almost nothing. It needs a flat, a split or supports.":"")],
+    ["Closed surface",m.openEdges>0,m.openEdges?"No, "+m.openEdges+" open edges. The PC session repairs this first.":"Yes"],
+    ["Triangles",m.tris>90000,Math.round(m.tris).toLocaleString()+(m.tris>90000?". Heavy enough to hang Flash Studio.":m.tris>30000?". On the heavy side.":"")],
+    ["Weight if solid PLA",false,"at most "+(m.volume*1.24/1000/28.3495).toFixed(2)+" oz ("+Math.round(m.volume*1.24/1000)+" g); far less with infill"]
+  ];
+}
+function renderParam(){
+  var p=cur();if(!p)return;
+  var pl=planOf(p),el=$("#paramBody"),h="";
+  if(!pl){el.innerHTML='<p class="note">The shape is built from the plan. Make the plan first.</p>';return;}
+  var parts=arr(pl.parts).filter(function(x){return x&&x.model;});
+  if(!parts.length){el.innerHTML='<p class="note">This plan has no shape recipe'+(pl.route==="sculpt"?" because Claude chose sculpting. Switch to hi3d, or ask for a measured version in the box above.":". Ask Claude for one in the box above.")+'</p>';return;}
+  if(rt.building){el.innerHTML='<p class="note">Building the shape… a few seconds on a phone.</p>';return;}
+  if(rt.buildErr){el.innerHTML='<p class="note bad">The shape couldn\'t be built: '+esc(rt.buildErr)+'.</p>'+(sample?'<button class="btn" data-act="fixShape">Ask Claude to fix the shape</button>':'');return;}
+  if(!rt.parts){el.innerHTML='<button class="btn" data-act="build">Build the shape</button>';return;}
+  var brim=Number(pl.print&&pl.print.brim_mm);if(!isFinite(brim)||brim<0)brim=5;
+  rt.parts.forEach(function(part){
+    h+='<div><h3>'+esc(part.name)+(part.qty>1?" × "+part.qty:"")+'</h3><table class="kv">'+checksFor(part,brim).map(function(r){return '<tr><th>'+r[0]+'</th>'+flag(r[1],esc(r[2]))+'</tr>';}).join("")+'</table></div>';
+  });
+  h+='<p class="fine">Measured on the phone as a first look. The readiness check on the PC is the one that counts.</p><button class="btn plain" data-act="build">Rebuild</button>';
+  el.innerHTML=h;
+}
+async function buildShape(){
+  var p=cur(),pl=planOf(p),my=rt;if(!pl||rt.building)return;
+  var parts=arr(pl.parts).filter(function(x){return x&&x.model;});
+  if(!parts.length){renderParam();return;}
+  rt.building=true;rt.buildErr=null;rt.parts=null;renderParam();
+  await sleep(60);
+  var out=[];
+  try{
+    for(var i=0;i<parts.length;i++){
+      var pos=Engine.make(parts[i].model);
+      out.push({name:String(parts[i].name||"part "+(i+1)).slice(0,60),qty:Math.max(1,Math.round(Number(parts[i].qty)||1)),pos:pos,m:Engine.measure(pos)});
+      await sleep(10);
+    }
+  }catch(e){
+    if(rt!==my)return;
+    rt.building=false;rt.buildErr=String(e&&e.message||e).slice(0,200);renderParam();renderPack();return;
+  }
+  if(rt!==my)return;
+  rt.building=false;rt.parts=out;
+  renderParam();showParts(out);
+  if(p.stage==="planned"||p.stage==="idea"){saveFor(p.id,{stage:"shaped"});renderHead();}
+  renderPack();
+}
+
+/* ---------- hi3d quotes and spending ---------- */
+function quoteHTML(kind){
+  var q=rt.quote[kind];if(!q)return "";
+  if(q.loading)return '<p class="note">Asking hi3d for a price…</p>';
+  if(q.err)return '<p class="note bad">'+esc(q.err)+'</p>';
+  var cost=q.estimated_points,bal=q.available_points,label=kind==="img"?"draw 4 views":"build the model";
+  var h='<div class="quote"><dl><div><dt>This costs</dt><dd>'+esc(cost)+' pts</dd></div><div><dt>Your balance</dt><dd>'+esc(bal)+' pts</dd></div><div><dt>Left after</dt><dd>'+esc(bal-cost)+' pts</dd></div></dl>';
+  if(q.msg)h+='<p class="note'+(q.bad?" bad":"")+'">'+esc(q.msg)+'</p>';
+  if(!q.used){
+    if(q.can_submit===false||typeof cost!=="number")h+='<p class="note bad">hi3d won\'t accept this quote. The usual reason is not enough points.</p>';
+    else h+='<button class="btn spend" data-act="spend" data-kind="'+kind+'">Spend '+esc(cost)+' points · '+label+'</button>';
+    h+='<p class="fine">Quote holds until '+esc(fmtTime(q.expires_at))+'. One tap is one charge. Nothing is ever retried for you.</p>';
+  }
+  return h+'</div>';
+}
+function renderQuote(kind){ $(kind==="img"?"#imgQuote":"#modelQuote").innerHTML=quoteHTML(kind); }
+
+async function getQuote(kind){
+  var p=cur();if(!p)return;
+  if(!mcp){rt.quote[kind]={err:"hi3d isn't available in this view."};renderQuote(kind);return;}
+  if(rt.quote[kind]&&(rt.quote[kind].loading||(rt.quote[kind].used&&rt.busy)))return;
+  var my=rt,input,tool;
+  if(kind==="img"){
+    var text=$("#prompt").value.trim();
+    if(!text){rt.quote.img={err:"Describe the object first."};renderQuote("img");return;}
+    var full=$("#printWords").checked?text+". "+PRINT_WORDS:text;
+    input={prompt:full.slice(0,2000),model_name:$("#imgModel").value,multi_view:true,operation:"text_to_image",aspect_ratio:"1:1",style:$("#imgStyle").value};
+    tool="quote_image_generation";
+    saveFor(p.id,{prompt:text,imgModel:input.model_name});
+  }else{
+    var ch=(p.chosen||[]).slice(0,4);
+    if(!p.imageTaskId||!ch.length){rt.quote.model={err:"Pick at least one view first."};renderQuote("model");return;}
+    /* source_images is 0-based everywhere; never the 1-based source_image_number */
+    input={source_images:ch.map(function(i){return {task_id:p.imageTaskId,image_index:i};}),
+           version:$("#mVersion").value,model_type:$("#mQuality").value,generation_type:$("#mType").value,pbr:$("#mPbr").checked,license:"private"};
+    tool="quote_generation";
+  }
+  rt.quote[kind]={loading:true};renderQuote(kind);
+  try{
+    var q=payloadOf(await read(tool,input));
+    if(rt!==my)return;
+    if(!q.quote_id)q={err:"hi3d didn't return a quote. Try again."};
+    rt.quote[kind]=q;
+    if(typeof q.available_points==="number"){S.balance=q.available_points;showBalance();}
+  }catch(e){ if(rt!==my)return; rt.quote[kind]={err:why(e)+" Nothing was spent."}; }
+  renderQuote(kind);
+}
+
+async function spend(kind){
+  var q=rt.quote[kind],p=cur();
+  if(!q||!q.quote_id||q.used||rt.busy||!p||!mcp)return;
+  if(Date.parse(q.expires_at)<Date.now()){rt.quote[kind]={err:"That quote ran out. Get a new one."};renderQuote(kind);return;}
+  q.used=true;q.msg="Sending to hi3d…";q.bad=false;rt.busy=true;renderQuote(kind);   /* one submission per quote */
+  var my=rt,pid=p.id;
+  try{
+    var t=payloadOf(await call(kind==="img"?"create_image_generation":"create_generation",{quote_id:q.quote_id,confirmed:true}));
+    my.busy=false;
+    if(!t.task_id){
+      q.msg="hi3d took the job but didn't say which task it is. Open Recent hi3d tasks below and attach it. Don't quote again first.";q.bad=true;
+    }else{
+      q.msg="Started. "+q.estimated_points+" points spent.";
+      if(kind==="img")await saveFor(pid,{imageTaskId:t.task_id,h3:"views",chosen:[],route:"sculpt"});
+      else await saveFor(pid,{modelTaskId:t.task_id,h3:"model",modelPageUrl:t.model_page_url||null,route:"sculpt"});
+      if(rt===my){my.task[kind]=t;if(kind==="img"){my.images=[];my.quote.model=null;}renderAll();poll(kind);}
+    }
+  }catch(e){
+    my.busy=false;
+    if(e&&NOT_SENT[e.code]){q.used=false;q.msg=why(e)+" Nothing was spent.";q.bad=true;}
+    else if(e&&e.code==="tool_error"){q.msg=why(e)+" This quote is closed. Check your balance, then get a new quote.";q.bad=true;}
+    else{q.msg=why(e)+" hi3d never confirmed, so the points may or may not be gone. This quote is closed. Check Recent hi3d tasks below before you quote again.";q.bad=true;}
+  }
+  if(rt===my)renderQuote(kind);
+  refreshBalance();
+}
+
+/* ---------- hi3d progress polling, paced by next_poll_after ---------- */
+function stopPolls(){clearTimeout(rt.timers.img);clearTimeout(rt.timers.model);}
+function ended(t){return t&&(t.status==="failed"||t.status==="cancelled"||t.status==="canceled");}
+async function poll(kind){
+  var my=rt,p=cur();if(!p||!mcp)return;
+  var id=kind==="img"?p.imageTaskId:p.modelTaskId;if(!id)return;
+  clearTimeout(my.timers[kind]);
+  if(document.hidden){my.deferred[kind]=true;return;}
+  my.deferred[kind]=false;
+  var r;
+  try{r=await read("get_task",{task_id:id});}
+  catch(e){if(rt===my){my.pollErr[kind]=why(e);renderKind(kind);}return;}
+  p=cur();
+  if(rt!==my||!p||(kind==="img"?p.imageTaskId:p.modelTaskId)!==id)return;
+  var t=payloadOf(r);my.pollErr[kind]=null;my.task[kind]=t;
+  if(t.status==="succeeded"){
+    if(kind==="img"){
+      my.images=imagesOf(r);
+      if(!my.images.length){
+        try{var o=await read("get_task_outputs",{task_id:id});my.images=imagesOf(o);var op=payloadOf(o);if(op.assets)t.assets=op.assets;}catch(e){}
+        if(rt!==my)return;
+      }
+      if(p.h3==="views"||p.h3==="idea"||!p.h3){
+        var n=Math.max(my.images.length,(t.assets||[]).length);
+        var patch={h3:"pick"};
+        if(!(p.chosen&&p.chosen.length))patch.chosen=[0,1,2,3].slice(0,n);
+        saveFor(p.id,patch);refreshBalance();
+      }
+    }else{
+      try{var o2=payloadOf(await read("get_task_outputs",{task_id:id}));if(o2.assets)my.task.model=t=o2;}catch(e){}
+      if(rt!==my)return;
+      if(p.h3!=="done"||p.modelPageUrl!==(t.model_page_url||null)){
+        var pt={h3:"done",modelPageUrl:t.model_page_url||null};
+        if(p.stage!=="packaged")pt.stage="shaped";
+        saveFor(p.id,pt);refreshBalance();
+      }
+    }
+  }else if(ended(t)){
+    refreshBalance();
+  }else{
+    my.timers[kind]=setTimeout(function(){poll(kind);},Math.max(3,Number(t.next_poll_after)||10)*1000);
+  }
+  renderKind(kind);
+}
+function renderKind(kind){renderHead();if(kind==="img"){renderViews();renderModel();}else{renderModel();renderFiles();renderPack();}}
+function progressHTML(t,what){
+  var pct=Math.max(0,Math.min(100,Number(t&&t.progress)||0));
+  return '<p class="note">'+what+(t&&t.stage?" · "+esc(t.stage):"")+' · '+pct+'%</p><div class="meter"><i style="width:'+pct+'%"></i></div><p class="fine">You can leave this page. The job keeps running at hi3d and this project picks it up when you come back.</p>';
+}
+function failedHTML(t,what){
+  return '<p class="note bad">hi3d reported that '+what+' failed'+(t&&t.error&&t.error.code?" ("+esc(t.error.code)+")":"")+'. Check your balance above; hi3d handles any refund on its own site.</p>';
+}
+
+/* ---------- hi3d views + picking ---------- */
+function renderViews(){
+  var p=cur(),el=$("#viewsBody");if(!p)return;
+  var t=rt.task.img;
+  if(!p.imageTaskId){el.innerHTML='<p class="note">No drawings yet. The quote above makes four: front, back, left and right.</p>';return;}
+  if(rt.pollErr.img){el.innerHTML='<p class="note bad">'+esc(rt.pollErr.img)+'</p><button class="btn" data-act="repoll" data-kind="img">Check again</button>';return;}
+  if(!t){el.innerHTML='<p class="note">'+(mcp?"Checking on your drawings…":"Connect hi3d to see these drawings.")+'</p>';return;}
+  if(ended(t)){el.innerHTML=failedHTML(t,"the drawings");return;}
+  if(t.status!=="succeeded"){el.innerHTML=progressHTML(t,"Drawing four views");return;}
+  var ch=p.chosen||[],assets=t.assets||[],n=Math.max(rt.images.length,assets.length),h="";
+  h+='<p class="note">Tap the drawings in this order: <b>front, back, left, right</b>. Up to four. Four matching views give a much better model than one.</p><div class="imgs">';
+  for(var i=0;i<n;i++){
+    var pos=ch.indexOf(i);
+    h+='<button class="tile'+(pos>=0?" on":"")+'" data-act="pick" data-i="'+i+'" aria-pressed="'+(pos>=0)+'">'+
+       (rt.images[i]?'<img alt="View '+(i+1)+'" src="'+rt.images[i]+'">':'<span>Image '+(i+1)+'</span>')+
+       (pos>=0?'<span class="tag">'+(pos+1)+' · '+SLOTS[pos]+'</span>':'')+'<span class="num">#'+(i+1)+'</span></button>';
+  }
+  h+='</div>';
+  if(!rt.images.length&&assets.length){
+    h+='<p class="fine">hi3d didn\'t send the pictures into this page. Open them: '+assets.map(function(a,i){return '<a target="_blank" rel="noopener" href="'+esc(a.url)+'">image '+(i+1)+'</a>';}).join(", ")+'</p>';
+  }
+  h+='<p class="note">'+(ch.length?"Chosen: "+ch.map(function(i,k){return SLOTS[k]+" = #"+(i+1);}).join(", "):"Nothing chosen yet.")+'</p>';
+  if(ch.length)h+='<button class="btn plain" data-act="clearPick">Clear and pick again</button>';
+  el.innerHTML=h;
+}
+function pick(i){
+  var p=cur();if(!p)return;
+  var ch=(p.chosen||[]).slice(),pos=ch.indexOf(i);
+  if(pos>=0)ch.splice(pos,1);else if(ch.length<4)ch.push(i);else return;
+  rt.quote.model=null;
+  saveFor(p.id,{chosen:ch});renderViews();renderModel();
+}
+
+/* ---------- hi3d model + files ---------- */
+function renderModel(){
+  var p=cur();if(!p)return;
+  var imgOk=rt.task.img&&rt.task.img.status==="succeeded";
+  var show=!!p.modelTaskId||(imgOk&&(p.chosen||[]).length>0);
+  $("#secModel").hidden=!show;if(!show)return;
+  var t=rt.task.model,h="";
+  if(p.modelTaskId){
+    if(rt.pollErr.model)h='<p class="note bad">'+esc(rt.pollErr.model)+'</p><button class="btn" data-act="repoll" data-kind="model">Check again</button>';
+    else if(!t)h='<p class="note">Checking on your model…</p>';
+    else if(t.status==="succeeded")h='<p class="note ok">Model built'+(typeof t.actual_points==="number"?" for "+t.actual_points+" points":"")+'. Files are below.</p>';
+    else if(ended(t))h=failedHTML(t,"the model");
+    else h=progressHTML(t,"Building the model");
+  }
+  $("#modelStatus").innerHTML=h;
+  var running=p.modelTaskId&&t&&t.status!=="succeeded"&&!ended(t);
+  $("#modelForm").hidden=!imgOk||!(p.chosen||[]).length||!!running||(!!p.modelTaskId&&!t&&!rt.pollErr.model);
+  renderQuote("model");
+}
+function renderFiles(){
+  var p=cur();if(!p)return;
+  var t=rt.task.model,ok=p.modelTaskId&&t&&t.status==="succeeded";
+  $("#secFiles").hidden=!ok;if(!ok)return;
+  var url=t.model_page_url||p.modelPageUrl,h="";
+  if(url)h+='<a class="btn" target="_blank" rel="noopener" href="'+esc(url)+'">Open the model on hi3d</a>';
+  var glbs=(t.assets||[]).filter(function(a){return String(a.format).toUpperCase()==="GLB";});
+  if(glbs.length){
+    h+='<div class="btns">'+glbs.map(function(a){
+      var small=/\/preview\//.test(a.url);
+      return '<a class="btn" target="_blank" rel="noopener" href="'+esc(a.url)+'">Download '+(small?"preview GLB":"full GLB")+'</a>';}).join("")+'</div>';
+    h+='<p class="fine">GLB is a format for viewing. The AD5X can\'t print it. Links go stale after a while.</p>';
+  }else h+='<p class="note">hi3d didn\'t list a GLB file yet.</p>';
+  h+='<button class="btn plain" data-act="relink">Refresh the links (free)</button>';
+  $("#filesBody").innerHTML=h;
+}
+async function relink(){
+  var p=cur(),my=rt;if(!p||!p.modelTaskId||!mcp)return;
+  try{var o=payloadOf(await read("get_task_outputs",{task_id:p.modelTaskId}));if(rt===my&&o.task_id){my.task.model=o;renderFiles();}}
+  catch(e){banner(why(e));}
+}
+async function recent(){
+  var my=rt,el=$("#recentBody");if(!mcp){el.innerHTML='<p class="note bad">hi3d isn\'t available in this view.</p>';return;}
+  el.innerHTML='<p class="note">Loading…</p>';
+  try{
+    var lst=payloadOf(await read("list_tasks",{limit:15})).tasks||[];
+    if(rt!==my)return;
+    my.recent=lst;
+    el.innerHTML=lst.length?'<ul class="tasks">'+lst.map(function(t,i){
+      var is3d=t.task_type==="model3d";
+      return '<li><span><b>'+(is3d?"3D model":"Images")+'</b> · '+esc(t.status)+' · '+esc(fmtTime(t.created_at))+(typeof t.actual_points==="number"?" · "+t.actual_points+" pts":"")+'</span>'+
+        '<span class="fine">'+esc(t.summary||"")+' · '+esc(String(t.task_id).slice(0,8))+'…</span>'+
+        (t.status!=="failed"?'<button class="btn" data-act="attach" data-i="'+i+'">'+(is3d?"Use as this project\'s model":"Use as this project\'s drawings")+'</button>':'')+'</li>';
+    }).join("")+'</ul>':'<p class="note">No tasks on this hi3d account yet.</p>';
+  }catch(e){if(rt===my)el.innerHTML='<p class="note bad">'+esc(why(e))+'</p>';}
+}
+async function attach(i){
+  var p=cur(),t=rt.recent&&rt.recent[i];if(!p||!t)return;
+  if(t.task_type==="model3d"){
+    await saveFor(p.id,{modelTaskId:t.task_id,h3:"model",modelPageUrl:t.model_page_url||null,route:"sculpt"});
+    rt.task.model=null;rt.pollErr.model=null;renderAll();poll("model");
+  }else{
+    await saveFor(p.id,{imageTaskId:t.task_id,h3:"views",chosen:[],route:"sculpt"});
+    rt.task.img=null;rt.images=[];rt.pollErr.img=null;rt.quote.model=null;renderAll();poll("img");
+  }
+  $("#recentBody").innerHTML='<p class="note ok">Attached.</p>';
+}
+
+/* ---------- viewer ---------- */
+var V={};
+function initViewer(){
+  if(V.r)return true;
+  if(typeof THREE==="undefined")return false;
+  var box=$("#viewer");
+  try{V.r=new THREE.WebGLRenderer({antialias:true,alpha:true});}catch(e){return false;}
+  V.r.setPixelRatio(Math.min(window.devicePixelRatio||1,2));
+  V.r.outputEncoding=THREE.sRGBEncoding;
+  box.appendChild(V.r.domElement);
+  V.scene=new THREE.Scene();
+  V.cam=new THREE.PerspectiveCamera(40,1,0.01,1000);
+  V.scene.add(new THREE.HemisphereLight(0xffffff,0x56606e,1.1));
+  var d=new THREE.DirectionalLight(0xffffff,0.9);d.position.set(2,3,4);V.scene.add(d);
+  V.bed=new THREE.GridHelper(BED,22,0x8a94a0,0x8a94a0);V.bed.material.transparent=true;V.bed.material.opacity=0.45;V.scene.add(V.bed);
+  if(THREE.OrbitControls){V.ctl=new THREE.OrbitControls(V.cam,V.r.domElement);V.ctl.addEventListener("change",draw);}
+  if(window.ResizeObserver)new ResizeObserver(sizeViewer).observe(box);
+  return true;
+}
+function draw(){if(V.r)V.r.render(V.scene,V.cam);}
+function sizeViewer(){
+  var box=$("#viewer"),w=box.clientWidth,h=box.clientHeight;if(!w||!h||!V.r)return;
+  V.r.setSize(w,h,false);V.cam.aspect=w/h;V.cam.updateProjectionMatrix();draw();
+}
+function clearViewer(){
+  if(V.model&&V.scene){V.scene.remove(V.model);V.model.traverse(function(o){if(o.geometry)o.geometry.dispose();});}
+  V.model=null;V.kind=null;V.name=null;
+  $("#viewer").hidden=true;$("#viewerInfo").innerHTML='<p class="note">The shape appears here once it is built.</p>';
+}
+function frame(scale){
+  var box=new THREE.Box3().setFromObject(V.model),size=box.getSize(new THREE.Vector3()),c=box.getCenter(new THREE.Vector3());
+  var m=Math.max(size.x,size.y,size.z,scale||0)||1;
+  V.cam.near=m/100;V.cam.far=m*100;V.cam.position.set(c.x+m*0.9,c.y+m*0.7,c.z+m*1.7);V.cam.lookAt(c);V.cam.updateProjectionMatrix();
+  if(V.ctl){V.ctl.target.copy(c);V.ctl.update();}
+  sizeViewer();setTimeout(draw,400);
+  return size;
+}
+/* parts laid out along X with room for two brims between them */
+function layout(parts){
+  var gap=20,total=0,x=0;
+  parts.forEach(function(p){total+=p.m.size[0];});total+=gap*(parts.length-1);
+  return parts.map(function(p){var cx=-total/2+x+p.m.size[0]/2;x+=p.m.size[0]+gap;return cx;});
+}
+function showParts(parts){
+  $("#viewer").hidden=false;
+  if(!initViewer()){$("#viewer").hidden=true;$("#viewerInfo").innerHTML='<p class="note bad">3D rendering can\'t start in this view. The shape and the package are still fine.</p>';return;}
+  if(V.model)V.scene.remove(V.model);
+  var g=new THREE.Group(),xs=layout(parts),mat=new THREE.MeshStandardMaterial({color:0xd9952e,roughness:0.75,metalness:0.05,side:THREE.DoubleSide});
+  parts.forEach(function(p,i){
+    var geo=new THREE.BufferGeometry();geo.setAttribute("position",new THREE.BufferAttribute(p.pos,3));geo.computeVertexNormals();
+    var mesh=new THREE.Mesh(geo,mat);mesh.position.x=xs[i];g.add(mesh);
+  });
+  g.rotation.x=-Math.PI/2;   /* model is Z-up, the viewer is Y-up */
+  V.model=g;V.kind="param";V.scene.add(g);g.updateMatrixWorld(true);V.bed.visible=true;
+  frame(60);
+  $("#viewerInfo").innerHTML='<p class="fine">Drag to spin, pinch to zoom. The grid is the AD5X bed, 220 mm across in 10 mm squares.</p>';
+}
+function parseGLB(buf){return new Promise(function(res,rej){try{new THREE.GLTFLoader().parse(buf,"",res,rej);}catch(e){rej(e);}});}
+/* fallback when textures can't load here: keep the shape, drop the images and materials */
+function stripGLB(buf){
+  var dv=new DataView(buf);
+  if(dv.getUint32(0,true)!==0x46546C67)throw new Error("not a GLB file");
+  var jl=dv.getUint32(12,true);
+  var json=JSON.parse(new TextDecoder().decode(new Uint8Array(buf,20,jl)));
+  var rest=new Uint8Array(buf,20+jl);
+  delete json.images;delete json.textures;delete json.samplers;delete json.materials;
+  (json.meshes||[]).forEach(function(m){(m.primitives||[]).forEach(function(pr){delete pr.material;});});
+  ["extensionsUsed","extensionsRequired"].forEach(function(k){
+    if(json[k]){json[k]=json[k].filter(function(x){return !/^(KHR_materials|KHR_texture|EXT_texture)/.test(x);});if(!json[k].length)delete json[k];}
+  });
+  var js=new TextEncoder().encode(JSON.stringify(json)),pad=(4-js.length%4)%4;
+  var out=new Uint8Array(20+js.length+pad+rest.length),odv=new DataView(out.buffer);
+  odv.setUint32(0,0x46546C67,true);odv.setUint32(4,2,true);odv.setUint32(8,out.length,true);
+  odv.setUint32(12,js.length+pad,true);odv.setUint32(16,0x4E4F534A,true);
+  out.set(js,20);for(var i=0;i<pad;i++)out[20+js.length+i]=0x20;
+  out.set(rest,20+js.length+pad);
+  return out.buffer;
+}
+async function loadGLBFile(file){
+  var info=$("#viewerInfo");
+  if(!file)return;
+  $("#viewer").hidden=false;
+  if(!initViewer()||!THREE.GLTFLoader){$("#viewer").hidden=true;info.innerHTML='<p class="note bad">3D rendering can\'t start in this view. The GLB you downloaded is still fine.</p>';return;}
+  info.innerHTML='<p class="note">Reading '+esc(file.name)+'…</p>';
+  var buf,g,plain=false;
+  try{buf=await file.arrayBuffer();}catch(e){info.innerHTML='<p class="note bad">Couldn\'t read that file.</p>';return;}
+  try{g=await parseGLB(buf.slice(0));}
+  catch(e){
+    try{g=await parseGLB(stripGLB(buf));plain=true;}
+    catch(e2){
+      $("#viewer").hidden=true;
+      info.innerHTML='<p class="note bad">This page couldn\'t open that file'+(/draco|meshopt/i.test(String(e2&&e2.message||e&&e.message))?" because it is compressed in a way this page doesn't read":"")+'. Use the model on the PC instead.</p>';return;
+    }
+  }
+  if(V.model)V.scene.remove(V.model);
+  V.model=g.scene;V.kind="glb";V.scene.add(V.model);V.model.updateMatrixWorld(true);V.bed.visible=false;
+  var size=frame(0),tris=0;
+  V.model.traverse(function(o){if(o.isMesh&&o.geometry){var ge=o.geometry;tris+=ge.index?ge.index.count/3:(ge.attributes.position?ge.attributes.position.count/3:0);}});
+  V.tris=tris;
+  V.name=(file.name||"model").replace(/\.glb$/i,"").replace(/[^A-Za-z0-9_-]+/g,"-").slice(0,60)||"model";
+  info.innerHTML='<table class="kv"><tr><th>Triangles</th>'+flag(tris>90000,Math.round(tris).toLocaleString()+(tris>90000?". Too heavy for Flash Studio as it is.":""))+'</tr><tr><th>Box</th><td>'+size.x.toFixed(2)+' × '+size.y.toFixed(2)+' × '+size.z.toFixed(2)+' model units, not inches or mm</td></tr></table>'+
+    '<p class="fine">Drag to spin, pinch to zoom.'+(plain?" Shown without its colours; the shape is complete.":"")+'</p>';
+  renderPack();
+}
+
+/* ---------- files: STL, 3MF, zip ---------- */
+var enc=new TextEncoder();
+function stlFrom(pos){
+  var n=pos.length/9,buf=new ArrayBuffer(84+n*50),dv=new DataView(buf),o=84;
+  dv.setUint32(80,n,true);
+  for(var t=0;t<pos.length;t+=9){
+    var ux=pos[t+3]-pos[t],uy=pos[t+4]-pos[t+1],uz=pos[t+5]-pos[t+2],vx=pos[t+6]-pos[t],vy=pos[t+7]-pos[t+1],vz=pos[t+8]-pos[t+2];
+    var nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx,l=Math.sqrt(nx*nx+ny*ny+nz*nz)||1;
+    dv.setFloat32(o,nx/l,true);dv.setFloat32(o+4,ny/l,true);dv.setFloat32(o+8,nz/l,true);
+    for(var k=0;k<9;k++)dv.setFloat32(o+12+k*4,pos[t+k],true);
+    o+=50;
+  }
+  return new Uint8Array(buf);
+}
+function threeMF(parts){
+  var xs=layout(parts),objs="",items="";
+  parts.forEach(function(p,i){
+    var ids=new Map(),verts=[],tris=[],pos=p.pos;
+    for(var t=0;t<pos.length;t+=9){
+      var tri=[];
+      for(var k=0;k<3;k++){
+        var x=pos[t+k*3],y=pos[t+k*3+1],z=pos[t+k*3+2],key=Math.round(x*1e3)+","+Math.round(y*1e3)+","+Math.round(z*1e3),id=ids.get(key);
+        if(id===undefined){id=ids.size;ids.set(key,id);verts.push('<vertex x="'+x.toFixed(4)+'" y="'+y.toFixed(4)+'" z="'+z.toFixed(4)+'"/>');}
+        tri.push(id);
+      }
+      if(tri[0]!==tri[1]&&tri[1]!==tri[2]&&tri[0]!==tri[2])tris.push('<triangle v1="'+tri[0]+'" v2="'+tri[1]+'" v3="'+tri[2]+'"/>');
+    }
+    objs+='<object id="'+(i+1)+'" type="model" name="'+esc(p.name)+'"><mesh><vertices>'+verts.join("")+'</vertices><triangles>'+tris.join("")+'</triangles></mesh></object>';
+    items+='<item objectid="'+(i+1)+'" transform="1 0 0 0 1 0 0 0 1 '+(110+xs[i]).toFixed(3)+' 110 0"/>';
+  });
+  var model='<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>'+objs+'</resources><build>'+items+'</build></model>';
+  return zipBytes([
+    {name:"[Content_Types].xml",data:enc.encode('<?xml version="1.0" encoding="UTF-8"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>')},
+    {name:"_rels/.rels",data:enc.encode('<?xml version="1.0" encoding="UTF-8"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>')},
+    {name:"3D/3dmodel.model",data:enc.encode(model)}
+  ]);
+}
+var CRC=null;
+function crc32(u8){
+  if(!CRC){CRC=new Uint32Array(256);for(var n=0;n<256;n++){var c=n;for(var k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;CRC[n]=c>>>0;}}
+  var crc=0xFFFFFFFF;for(var i=0;i<u8.length;i++)crc=CRC[(crc^u8[i])&255]^(crc>>>8);
+  return (crc^0xFFFFFFFF)>>>0;
+}
+/* store-only zip: [{name, data: Uint8Array}] -> array of chunks */
+function zipChunks(files){
+  var chunks=[],central=[],off=0;
+  files.forEach(function(f){
+    var n=enc.encode(f.name),crc=crc32(f.data),sz=f.data.length;
+    var lh=new DataView(new ArrayBuffer(30));
+    lh.setUint32(0,0x04034b50,true);lh.setUint16(4,20,true);lh.setUint16(6,0x0800,true);lh.setUint16(12,0x21,true);
+    lh.setUint32(14,crc,true);lh.setUint32(18,sz,true);lh.setUint32(22,sz,true);lh.setUint16(26,n.length,true);
+    var cd=new DataView(new ArrayBuffer(46));
+    cd.setUint32(0,0x02014b50,true);cd.setUint16(4,20,true);cd.setUint16(6,20,true);cd.setUint16(8,0x0800,true);cd.setUint16(14,0x21,true);
+    cd.setUint32(16,crc,true);cd.setUint32(20,sz,true);cd.setUint32(24,sz,true);cd.setUint16(28,n.length,true);cd.setUint32(42,off,true);
+    chunks.push(new Uint8Array(lh.buffer),n,f.data);central.push(new Uint8Array(cd.buffer),n);
+    off+=30+n.length+sz;
+  });
+  var cdSize=0;central.forEach(function(c){cdSize+=c.length;});
+  var end=new DataView(new ArrayBuffer(22));
+  end.setUint32(0,0x06054b50,true);end.setUint16(8,files.length,true);end.setUint16(10,files.length,true);end.setUint32(12,cdSize,true);end.setUint32(16,off,true);
+  return chunks.concat(central,[new Uint8Array(end.buffer)]);
+}
+function zipBytes(files){
+  var ch=zipChunks(files),len=0;ch.forEach(function(c){len+=c.length;});
+  var out=new Uint8Array(len),o=0;ch.forEach(function(c){out.set(c,o);o+=c.length;});
+  return out;
+}
+
+/* ---------- package ---------- */
+function startMessage(p){
+  var f=folderOf(p);
+  return 'Start a new print project called '+f+'. The package from my phone tool is the file '+f+'-package.zip, most likely in Downloads. '+
+    'Unzip it, read "Project Notes\\'+f+' - notes.txt" inside it, then follow section 6 of "C:\\Users\\wilki\\Desktop\\Family\\3D Printing\\PRINT PROCESS.txt": '+
+    'create the project folder under In Think Tank, move the package files into it, and check each mesh after reloading it from disk. '+
+    'Ask me the open questions in the notes before you build any 3mf. Nothing in the package has been through the gate.';
+}
+function line(k,v){return (k+":                    ").slice(0,20)+v;}
+function notesText(p,pl,sculptStl){
+  var f=folderOf(p),L=[],pr=(pl&&pl.print)||{},r=routeOf(p);
+  L.push(f+" - notes","=".repeat(f.length+8),"");
+  L.push("Written by the Print Idea Generator on the phone, "+new Date().toLocaleString()+".");
+  L.push("NOTHING HERE HAS BEEN GATED. It is a starting point for the project session.","");
+  L.push("WHAT IT IS","----------","Idea, in the user's words: "+(p.idea||p.name));
+  if(pl&&pl.summary)L.push(pl.summary);
+  L.push("");
+  if(p.notes)L.push("THE USER'S OWN NOTES AND MEASUREMENTS","-------------------------------------",p.notes,"");
+  var dims=arr(pl&&pl.dimensions);
+  if(dims.length){L.push("PLANNED DIMENSIONS","------------------");dims.forEach(function(d){L.push(line(String(d.label),inch(Number(d.mm))+" in ("+d.mm+" mm)"));});L.push("");}
+  if(pl){
+    L.push("PRINT SETTINGS TO START FROM (not gated)","----------------------------------------");
+    [["material",pr.material],["layer height",pr.layer_mm!=null?pr.layer_mm+" mm":null],["walls",pr.walls],["infill",pr.infill_pct!=null?pr.infill_pct+"%":null],["supports",pr.supports],["brim",pr.brim_mm!=null?pr.brim_mm+" mm":null],["orientation",pr.orientation],["colours",arr(pr.colours).join(", ")||null]]
+      .forEach(function(x){if(x[1]!=null&&x[1]!=="")L.push(line(x[0],String(x[1])));});
+    if(pr.material_why)L.push(line("why this material",pr.material_why));
+    L.push("");
+  }
+  [["OPEN QUESTIONS - ask the user before building",pl&&pl.questions],["ASSUMED",pl&&pl.assumptions],["RISKS",pl&&pl.risks]].forEach(function(s){
+    var it=arr(s[1]);if(it.length){L.push(s[0],"-".repeat(s[0].length));it.forEach(function(x){L.push("  * "+x);});L.push("");}
+  });
+  L.push("HOW THE SHAPE WAS MADE","----------------------");
+  if(r==="parametric"&&rt.parts){
+    L.push("Built from measurements on the phone. The recipe is in _work\\design.json.","Parts, each centred in X and Y and sitting on z = 0, in millimetres:");
+    rt.parts.forEach(function(q){
+      var m=q.m;
+      L.push("","  "+q.name+(q.qty>1?"   (print "+q.qty+")":""),
+        "    "+line("file","Parts STL\\"+fileName(q.name)+".stl"),
+        "    "+line("size",inch(m.size[0])+" x "+inch(m.size[1])+" x "+inch(m.size[2])+" in  ("+m.size[0].toFixed(2)+" x "+m.size[1].toFixed(2)+" x "+m.size[2].toFixed(2)+" mm)"),
+        "    "+line("triangles",String(Math.round(m.tris))),
+        "    "+line("open edges",m.openEdges+(m.openEdges?"   NOT CLOSED - repair before building":"   (closed, as measured on the phone)")),
+        "    "+line("plate contact",Math.round(m.contact)+" mm2"+(m.contact<60?"   ALMOST NOTHING - needs a flat, a split or supports":"")),
+        "    "+line("solid volume",(m.volume/1000).toFixed(1)+" cm3"));
+    });
+    L.push("","_work\\"+f+"_geometry_only.3mf holds the same meshes with NO settings. It is not a plate.","Build the real 3mf with make_3mf.py.");
+  }else if(r==="sculpt"){
+    L.push("Sculpted with hi3d from four drawn views. An image-to-3D mesh has NO REAL SIZE,","usually has holes and broken surfaces, and has no wall thickness. Repair and scale it first.");
+    if(p.prompt)L.push(line("drawing prompt",p.prompt));
+    if(p.imageTaskId)L.push(line("hi3d image task",p.imageTaskId)+"   views chosen (0-based, front/back/left/right): "+arr(p.chosen).join(", "));
+    if(p.modelTaskId)L.push(line("hi3d model task",p.modelTaskId));
+    if(p.modelPageUrl)L.push(line("model page",p.modelPageUrl));
+    L.push(sculptStl?"Parts STL\\"+sculptStl+" was converted from the GLB on the phone, turned Z-up, in model units.":"No mesh is in this package. Download the GLB from the model page on the PC.");
+  }else L.push("No shape was built on the phone.");
+  L.push("","WHAT IS OPEN","------------","  * everything in PRINT PROCESS.txt section 6: folder, notes, 3mf and presets, board row, viewer","  * the open questions above","  * check each mesh after reloading it from disk","");
+  return L.join("\r\n");
+}
+function fileName(s){return String(s).replace(/[^A-Za-z0-9_-]+/g,"_").replace(/^_+|_+$/g,"").slice(0,50)||"part";}
+function renderPack(){
+  var p=cur();if(!p)return;
+  var pl=planOf(p),r=routeOf(p),items=["Project Notes: the notes file, in the shape your process uses","START HERE.txt: the message that starts the Claude session"];
+  if(pl)items.push("_work/design.json: the plan and the shape recipe");
+  if(r==="parametric"&&rt.parts)items.push("Parts STL: "+rt.parts.length+" mesh"+(rt.parts.length>1?"es":"")+" in millimetres","_work: a geometry-only .3mf of the same meshes");
+  else if(r==="sculpt"&&V.kind==="glb"&&V.tris<=400000)items.push("Parts STL: the hi3d model converted to STL, with no real size");
+  else if(r==="sculpt")items.push(V.kind==="glb"?"No mesh: this model is too heavy to convert on a phone. The notes carry the hi3d links.":"No mesh yet: load the GLB above to include it, or the notes carry the hi3d links");
+  else items.push("No mesh yet: build the shape first");
+  $("#packBody").innerHTML='<ul>'+items.map(function(x){return '<li>'+esc(x)+'</li>';}).join("")+'</ul>'+
+    '<div class="warn"><strong>This is a project starter, not a print file.</strong>The .3mf inside has shapes only: no settings, no presets, no gate. Your process builds the real plate on the PC with make_3mf.py.</div>'+
+    '<p class="fine">The page can\'t send email or open a session itself. Save the zip, then attach it to an email or unzip it on the PC and paste the start message into a new Claude session in the 3D Printing environment.</p>';
+}
+async function pack(){
+  var p=cur(),msg=$("#packMsg");if(!p)return;
+  if(!dl){msg.className="note bad";msg.textContent="Saving files isn't available in this view. Open the page in Claude.";return;}
+  msg.className="note";msg.textContent="Putting the package together…";
+  await sleep(30);
+  var f=folderOf(p),pl=planOf(p),r=routeOf(p),files=[],sculptStl=null;
+  try{
+    if(r==="parametric"&&rt.parts){
+      rt.parts.forEach(function(q){files.push({name:"Parts STL/"+fileName(q.name)+".stl",data:stlFrom(q.pos)});});
+      files.push({name:"_work/"+f+"_geometry_only.3mf",data:threeMF(rt.parts)});
+    }else if(r==="sculpt"&&V.kind==="glb"&&V.model&&THREE.STLExporter&&V.tris<=400000){
+      var holder=new THREE.Group();holder.rotation.x=Math.PI/2;   /* glTF is Y-up; slicers are Z-up */
+      holder.add(V.model.clone(true));holder.updateMatrixWorld(true);
+      var out=new THREE.STLExporter().parse(holder,{binary:true});
+      sculptStl=fileName(V.name||f)+"_from_hi3d.stl";
+      files.push({name:"Parts STL/"+sculptStl,data:new Uint8Array(out.buffer,out.byteOffset||0,out.byteLength)});
+    }
+    if(pl)files.push({name:"_work/design.json",data:enc.encode(JSON.stringify(pl,null,2))});
+    files.unshift({name:"Project Notes/"+f+" - notes.txt",data:enc.encode(notesText(p,pl,sculptStl))});
+    files.unshift({name:"START HERE.txt",data:enc.encode("Paste this as the first message of a new Claude session in the 3D Printing environment:\r\n\r\n"+startMessage(p)+"\r\n")});
+    await dl.save({filename:f+"-package.zip",data:new Blob(zipChunks(files))});
+    msg.className="note ok";msg.textContent="Saved "+f+"-package.zip.";
+    $("#startMsg").textContent=startMessage(p);$("#startBox").hidden=false;
+    saveFor(p.id,{stage:"packaged"});renderHead();
+  }catch(e){
+    var c=e&&e.code;msg.className="note"+(c==="declined"?"":" bad");
+    msg.textContent=c==="declined"?"Not saved.":c==="rate_limited"?"A save prompt is already open. Try again in a moment.":c?"Saving isn't available in this view ("+c+").":"Couldn't build the package: "+String(e&&e.message||e).slice(0,120);
+  }
+}
+
+/* ---------- events ---------- */
+document.addEventListener("click",function(ev){
+  var b=ev.target.closest("[data-act]");if(!b)return;
+  var a=b.getAttribute("data-act"),p=cur();
+  if(a==="balance")refreshBalance();
+  else if(a==="create")createProject();
+  else if(a==="open")openProject(b.getAttribute("data-id"));
+  else if(a==="back")showList();
+  else if(a==="plan")askPlan("");
+  else if(a==="replan"){var c=$("#change").value.trim();if(!c){$("#change").focus();return;}askPlan(c);}
+  else if(a==="stopPlan"){if(rt.planCtl)rt.planCtl.abort();}
+  else if(a==="route"){if(p){saveFor(p.id,{route:b.getAttribute("data-r")});renderRoute();renderPack();if(routeOf(p)==="parametric"&&!rt.parts)buildShape();if(routeOf(p)==="sculpt"&&!$("#prompt").value.trim())suggestPrompt(false);}}
+  else if(a==="suggest")suggestPrompt(!!$("#prompt").value.trim());
+  else if(a==="build")buildShape();
+  else if(a==="fixShape")askPlan("The shape recipe failed to build with this error: "+rt.buildErr+". Fix the recipe so it builds, using only the listed ops, and keep everything else.");
+  else if(a==="quoteImg")getQuote("img");
+  else if(a==="quoteModel")getQuote("model");
+  else if(a==="spend")spend(b.getAttribute("data-kind"));
+  else if(a==="repoll"){rt.pollErr[b.getAttribute("data-kind")]=null;poll(b.getAttribute("data-kind"));}
+  else if(a==="pick")pick(Number(b.getAttribute("data-i")));
+  else if(a==="clearPick"){if(p){rt.quote.model=null;saveFor(p.id,{chosen:[]});renderViews();renderModel();}}
+  else if(a==="relink")relink();
+  else if(a==="recent")recent();
+  else if(a==="attach")attach(Number(b.getAttribute("data-i")));
+  else if(a==="pack")pack();
+  else if(a==="copyStart"){
+    var txt=$("#startMsg").textContent;
+    (navigator.clipboard&&navigator.clipboard.writeText?navigator.clipboard.writeText(txt):Promise.reject()).then(function(){b.textContent="Copied";},function(){
+      var rg=document.createRange();rg.selectNodeContents($("#startMsg"));var sel=window.getSelection();sel.removeAllRanges();sel.addRange(rg);b.textContent="Selected. Copy it from the menu";});
+  }
+  else if(a==="del1")$("#delBox").innerHTML='<button class="btn danger" data-act="del2">Yes, delete it for good</button><button class="btn plain" data-act="delNo">Keep it</button>';
+  else if(a==="delNo")$("#delBox").innerHTML='<button class="btn plain danger" data-act="del1">Delete this project</button>';
+  else if(a==="del2"){
+    var id=S.cur;S.projects=S.projects.filter(function(x){return x.id!==id;});
+    if(db)db.doc("projects/"+id).delete().catch(function(){banner("Couldn't delete that project.");});
+    showList();
+  }
+});
+$("#mVersion").addEventListener("change",function(){fillQuality();rt.quote.model=null;renderQuote("model");});
+["#mQuality","#mType","#mPbr"].forEach(function(s){$(s).addEventListener("change",function(){rt.quote.model=null;renderQuote("model");});});
+["#prompt","#imgModel","#imgStyle","#printWords"].forEach(function(s){$(s).addEventListener("input",function(){var q=rt.quote.img;if(q&&!q.used&&!q.loading){rt.quote.img=null;renderQuote("img");}});});
+$("#notes").addEventListener("change",function(){var p=cur();if(!p)return;saveFor(p.id,{notes:$("#notes").value}).then(function(){$("#notesMsg").textContent=db?"Saved. Claude reads these the next time you update the plan.":"";});});
+$("#glbFile").addEventListener("change",function(e){loadGLBFile(e.target.files&&e.target.files[0]);});
+document.addEventListener("visibilitychange",function(){
+  if(document.hidden){if(rt.planBusy)rt.leftScreen=true;return;}
+  if(rt.deferred.img)poll("img");
+  if(rt.deferred.model)poll("model");
+});
+
+/* ---------- boot ---------- */
+(async function(){
+  renderList();
+  var use=function(n){try{return window.claude&&window.claude.use?window.claude.use(n).catch(function(){return null;}):Promise.resolve(null);}catch(e){return Promise.resolve(null);}};
+  var got=await Promise.all([use("mcp"),use("db"),use("downloads"),use("sample")]);
+  mcp=got[0];db=got[1];dl=got[2];sample=got[3];
+  showBalance();
+  if(db)subscribe();
+  else{S.loaded=true;renderList();$("#plistNote").textContent="Saved projects aren't available in this view. Open the page in Claude while signed in.";}
+  if(mcp){refreshBalance().then(loadCaps);}
+  if(!sample)banner(window.STANDALONE?"Planning is switched off. Ask a parent to tap Parent setup at the top.":"Claude planning isn't available in this view. Open the page in Claude, signed in.");
+  if(S.cur)renderAll();
+})();
+})();
+</script>
+
+</body>
+</html>
